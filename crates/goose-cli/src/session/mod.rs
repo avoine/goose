@@ -3,6 +3,7 @@ mod completion;
 pub mod editor;
 mod elicitation;
 mod input;
+mod live;
 mod output;
 mod paste;
 mod program_status;
@@ -628,6 +629,33 @@ impl CliSession {
     }
 
     async fn run_interactive(&mut self, prompt: Option<String>) -> Result<()> {
+        // The completion cache starts empty: populating it here would issue
+        // prompts/list to every connected extension, so a slow responder could
+        // block the prompt right after we announced loading continues in the
+        // background. The loader refreshes the shared cache when it finishes.
+        let mut editor = self.create_editor()?;
+        let external_printer = editor
+            .create_external_printer()
+            .ok()
+            .map(|printer| Box::new(printer) as Box<dyn rustyline::ExternalPrinter + Send>);
+        let _live_updates =
+            (self.output_format == "text").then(|| live::LiveUpdates::start(external_printer));
+
+        // Attach before the first prompt so session/load replays the shared
+        // history into the live view and idle broadcasts are shown.
+        if !self.messages.is_empty() {
+            if let Err(error) = self
+                .services
+                .resume_provider_session(&self.session_id)
+                .await
+            {
+                tracing::warn!(%error, "Could not resume provider session at startup");
+            }
+            if let Some(live) = &_live_updates {
+                live.flush();
+            }
+        }
+
         if let Some(prompt) = prompt {
             let msg = Message::user().with_text(&prompt);
             self.process_message(msg, CancellationToken::default(), true)
@@ -641,11 +669,6 @@ impl CliSession {
             output::show_loading_extensions_background();
         }
 
-        // The completion cache starts empty: populating it here would issue
-        // prompts/list to every connected extension, so a slow responder could
-        // block the prompt right after we announced loading continues in the
-        // background. The loader refreshes the shared cache when it finishes.
-        let mut editor = self.create_editor()?;
         let history_manager = HistoryManager::new();
         history_manager.load(&mut editor);
 
@@ -1931,7 +1954,12 @@ impl CliSession {
     }
 
     /// Render all past messages from the session history
-    pub fn render_message_history(&self) {
+    pub async fn render_message_history(&self) {
+        if let Ok(provider) = self.services.provider(&self.session_id).await {
+            if provider.get_name().ends_with("-acp") {
+                return;
+            }
+        }
         let messages = self.messages.user_visible_messages();
         if messages.is_empty() {
             return;

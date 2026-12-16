@@ -1193,30 +1193,193 @@ fn print_markdown(content: &str, theme: Theme) {
     }
 }
 
+thread_local! {
+    static MARKDOWN_PRINTER: RefCell<bat::PrettyPrinter<'static>> =
+        RefCell::new(bat::PrettyPrinter::new());
+}
+
+struct StringWriter<'a>(&'a mut String);
+
+impl std::fmt::Write for StringWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.push_str(s);
+        Ok(())
+    }
+}
+
+fn configure_markdown_printer<'a>(
+    printer: &'a mut bat::PrettyPrinter<'static>,
+    content: &str,
+    theme: Theme,
+) -> &'a mut bat::PrettyPrinter<'static> {
+    printer
+        .input(bat::Input::from_reader(Box::new(std::io::Cursor::new(
+            content.as_bytes().to_vec(),
+        ))))
+        .theme(theme.as_str())
+        .colored_output(env_no_color())
+        .language("Markdown")
+        .wrapping_mode(WrappingMode::NoWrapping(true))
+}
+
 /// Renders markdown content using bat (no table processing)
 ///
 /// The printer is cached per thread because `PrettyPrinter::new()`
 /// deserializes bat's bundled syntax/theme assets; `print()` drains the
 /// queued inputs but leaves the printer reusable.
 fn print_markdown_raw(content: &str, theme: Theme) {
-    use std::cell::RefCell;
-    thread_local! {
-        static PRINTER: RefCell<bat::PrettyPrinter<'static>> =
-            RefCell::new(bat::PrettyPrinter::new());
-    }
-    PRINTER.with(|printer| {
-        printer
-            .borrow_mut()
-            .input(bat::Input::from_reader(Box::new(std::io::Cursor::new(
-                content.as_bytes().to_vec(),
-            ))))
-            .theme(theme.as_str())
-            .colored_output(env_no_color())
-            .language("Markdown")
-            .wrapping_mode(WrappingMode::NoWrapping(true))
+    MARKDOWN_PRINTER.with(|printer| {
+        configure_markdown_printer(&mut printer.borrow_mut(), content, theme)
             .print()
             .unwrap();
     });
+}
+
+fn render_markdown_raw_to_string(content: &str, theme: Theme) -> String {
+    let mut out = String::new();
+    MARKDOWN_PRINTER.with(|printer| {
+        let _ = configure_markdown_printer(&mut printer.borrow_mut(), content, theme)
+            .print_with_writer(Some(StringWriter(&mut out)));
+    });
+    out
+}
+
+pub(super) fn render_markdown_to_string(content: &str, theme: Theme) -> String {
+    if !std::io::stdout().is_terminal() {
+        return content.to_string();
+    }
+    let content = sanitize_terminal_output(content);
+    if let Some((before, table, after)) = extract_markdown_table(&content) {
+        let mut out = String::new();
+        if !before.is_empty() {
+            out.push_str(&render_markdown_raw_to_string(&before, theme));
+        }
+        out.push_str(&render_markdown_raw_to_string(&format_table(&table), theme));
+        if !after.is_empty() {
+            out.push_str(&render_markdown_raw_to_string(after, theme));
+        }
+        out
+    } else {
+        render_markdown_raw_to_string(&content, theme)
+    }
+}
+
+fn format_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => style(safe_truncate(s, 120)).green().to_string(),
+        Value::Number(n) => style(n.to_string()).yellow().to_string(),
+        Value::Bool(b) => style(b.to_string()).yellow().to_string(),
+        Value::Null => style("null").dim().to_string(),
+        other => style(other.to_string()).green().to_string(),
+    }
+}
+
+fn append_params(out: &mut String, value: Option<&Value>, depth: usize) {
+    let indent = INDENT.repeat(depth);
+    let Some(Value::Object(object)) = value else {
+        return;
+    };
+    for (key, val) in object {
+        match val {
+            Value::Object(inner) => {
+                out.push_str(&format!("{}{}:\n", indent, style(key).dim()));
+                append_params(out, Some(&Value::Object(inner.clone())), depth + 1);
+            }
+            Value::Array(items)
+                if items.iter().all(|item| {
+                    matches!(
+                        item,
+                        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null
+                    )
+                }) =>
+            {
+                let joined = items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Null => "null".to_string(),
+                        _ => unreachable!(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "{}{}: {}\n",
+                    indent,
+                    style(key).dim(),
+                    style(safe_truncate(&joined, 120)).green()
+                ));
+            }
+            Value::Array(items) => {
+                out.push_str(&format!("{}{}:\n", indent, style(key).dim()));
+                for item in items {
+                    out.push_str(&format!(
+                        "{}{}- {}\n",
+                        indent,
+                        INDENT,
+                        style(item.to_string()).green()
+                    ));
+                }
+            }
+            other => {
+                out.push_str(&format!(
+                    "{}{}: {}\n",
+                    indent,
+                    style(key).dim(),
+                    format_value(other)
+                ));
+            }
+        }
+    }
+}
+
+pub(super) fn render_live_tool_call(title: &str, input: Option<&Value>) -> String {
+    let parts = ToolNameParts::from(title);
+    let header = match parts.extension_name {
+        Some(extension_name) => format!(
+            "  {} {} {}",
+            style("▸").dim(),
+            style(parts.tool_name).dim(),
+            style(extension_display_name(extension_name))
+                .magenta()
+                .dim(),
+        ),
+        None => format!("  {} {}", style("▸").dim(), style(parts.tool_name).dim()),
+    };
+    let mut out = format!("\n  {}\n{}\n", style("─".repeat(40)).dim(), header);
+    append_params(&mut out, input, 1);
+    out.push('\n');
+    out
+}
+
+pub(super) fn render_live_tool_result(
+    title: Option<&str>,
+    output: Option<&str>,
+    is_error: bool,
+) -> String {
+    let Some(text) = output.filter(|text| !text.is_empty()) else {
+        return match (is_error, title) {
+            (true, Some(title)) => format!(
+                "    {}\n",
+                style(format!("✗ {}", sanitize_terminal_line(title)))
+                    .red()
+                    .dim()
+            ),
+            _ => String::new(),
+        };
+    };
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = sanitize_terminal_line(line);
+        let rendered = if is_error {
+            style(line).red().dim()
+        } else {
+            style(line).dim()
+        };
+        out.push_str(&format!("    {}\n", rendered));
+    }
+    out
 }
 
 fn extract_markdown_table(content: &str) -> Option<(String, Vec<&str>, &str)> {
@@ -1301,6 +1464,11 @@ fn extract_markdown_table(content: &str) -> Option<(String, Vec<&str>, &str)> {
 }
 
 fn print_table(table_lines: &[&str], theme: Theme) {
+    let table_str = format_table(table_lines);
+    print_markdown_raw(&table_str, theme);
+}
+
+fn format_table(table_lines: &[&str]) -> String {
     use comfy_table::{presets, Cell, CellAlignment, ContentArrangement, Table};
 
     let mut table = Table::new();
@@ -1380,8 +1548,7 @@ fn print_table(table_lines: &[&str], theme: Theme) {
         table.add_row(cells);
     }
 
-    let table_str = table.to_string();
-    print_markdown_raw(&table_str, theme);
+    table.to_string()
 }
 
 const INDENT: &str = "    ";

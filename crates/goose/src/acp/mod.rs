@@ -1,5 +1,8 @@
 mod common;
 mod handoff;
+use std::sync::{Arc, LazyLock, RwLock};
+
+use crate::conversation::TURN_CONTEXT_TAG;
 #[cfg(feature = "acp-http")]
 mod mcp_app_proxy;
 mod provider;
@@ -15,6 +18,78 @@ pub use goose_acp_types::{custom_notifications, custom_requests};
 pub use provider::{
     extension_configs_to_mcp_servers, AcpProvider, AcpProviderConfig, ACP_CURRENT_MODEL,
 };
+
+/// User-visible activity from an ACP session, translated from `session/update`
+/// notifications so host UIs can follow a session even when this provider is
+/// not running its own prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AcpSessionActivity {
+    UserMessage(String),
+    AgentMessage(String),
+    AgentThought(String),
+    ToolCall {
+        id: String,
+        title: String,
+        input: Option<serde_json::Value>,
+    },
+    ToolCallFinished {
+        id: String,
+        title: Option<String>,
+        is_error: bool,
+        output: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcpLiveNotification {
+    pub activity: AcpSessionActivity,
+    /// True while this provider is running its own `session/prompt`; agent
+    /// updates are already delivered through the prompt stream.
+    pub prompt_in_flight: bool,
+}
+
+pub type AcpLiveListener = Arc<dyn Fn(AcpLiveNotification) + Send + Sync>;
+
+static LIVE_LISTENER: LazyLock<RwLock<Option<AcpLiveListener>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Install a process-wide listener for live ACP session updates. Hosts that
+/// display one session (such as the CLI) use this to follow broadcasts from a
+/// shared session while idle.
+pub fn set_live_update_listener(listener: Option<AcpLiveListener>) {
+    if let Ok(mut guard) = LIVE_LISTENER.write() {
+        *guard = listener;
+    }
+}
+
+pub(crate) fn live_update_listener() -> Option<AcpLiveListener> {
+    LIVE_LISTENER.read().ok().and_then(|guard| guard.clone())
+}
+
+/// Removes goose's `<turn-context>` blocks from text that is about to be sent
+/// to an ACP agent or shown as its prompt. `None` means the text was only a
+/// turn-context block.
+pub(crate) fn strip_turn_context_blocks(text: &str) -> Option<String> {
+    let open = format!("<{TURN_CONTEXT_TAG}>");
+    let close = format!("</{TURN_CONTEXT_TAG}>");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut removed = false;
+    while let Some((before, after_open)) = rest.split_once(&open) {
+        out.push_str(before);
+        rest = match after_open.split_once(&close) {
+            Some((_, after_close)) => after_close,
+            None => "",
+        };
+        removed = true;
+    }
+    out.push_str(rest);
+    if !removed {
+        return Some(text.to_string());
+    }
+    let cleaned = out.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
 
 /// `data.reason` on a prompt error raised because the agent's account is out of credits.
 /// Set by the ACP server, read by the provider to tell a spent account apart from a

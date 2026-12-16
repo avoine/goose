@@ -60,7 +60,7 @@ pub(crate) fn build_handoff_context_memo(
         .agent_visible_messages()
         .iter()
         .filter(|message| !message.is_turn_context())
-        .map(|message| message.agent_visible_content())
+        .map(|message| strip_merged_turn_context(message.agent_visible_content()))
         .collect();
 
     if visible.is_empty() {
@@ -108,6 +108,22 @@ pub(crate) fn build_handoff_context_memo(
     body.push_str(&kept.join("\n"));
 
     Some(format!("{MEMO_HEADER}{body}{MEMO_FOOTER}"))
+}
+
+fn strip_merged_turn_context(mut message: Message) -> Message {
+    message.content = message
+        .content
+        .into_iter()
+        .filter_map(|content| match content {
+            MessageContent::Text(mut text) => crate::acp::strip_turn_context_blocks(&text.text)
+                .map(|cleaned| {
+                    text.text = cleaned;
+                    MessageContent::Text(text)
+                }),
+            other => Some(other),
+        })
+        .collect();
+    message
 }
 
 /// Ids of the most recent tool exchanges, keyed by response so parallel and batched

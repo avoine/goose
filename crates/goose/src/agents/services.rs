@@ -790,6 +790,28 @@ impl StateMachineServices {
         self.providers.provider_for(&session).await
     }
 
+    /// Attach the session's provider to the provider-side session saved in its
+    /// conversation, if there is one. ACP providers use this so a resumed CLI
+    /// session is attached to its shared agent session before the first prompt.
+    pub async fn resume_provider_session(&self, session_id: &str) -> Result<()> {
+        let provider = self.provider(session_id).await?;
+        let session = self.session_manager.get_session(session_id, true).await?;
+        let saved_session_id = session
+            .conversation
+            .as_ref()
+            .and_then(|conversation| {
+                super::latest_provider_session_id(conversation.messages(), provider.get_name())
+            })
+            .map(str::to_string);
+        let Some(saved_session_id) = saved_session_id else {
+            return Ok(());
+        };
+        provider
+            .resume(&saved_session_id)
+            .await
+            .map_err(|error| anyhow::anyhow!("Could not resume provider session: {error}"))
+    }
+
     pub async fn model_config_for_session(
         &self,
         session_id: &str,

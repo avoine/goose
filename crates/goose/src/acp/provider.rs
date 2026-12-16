@@ -33,7 +33,9 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as TokioMutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
 use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_token_cost};
-use crate::acp::{map_permission_response, PermissionDecision};
+use crate::acp::{
+    map_permission_response, AcpLiveNotification, AcpSessionActivity, PermissionDecision,
+};
 use crate::config::{Config, ExtensionConfig, GooseMode};
 use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY};
 use crate::permission::permission_confirmation::PrincipalType;
@@ -1224,6 +1226,18 @@ impl AcpClientLoop {
                         if let Some(ref cb) = notification_callback {
                             cb(notification.clone());
                         }
+                        if let Some(listener) = crate::acp::live_update_listener() {
+                            if let Some(activity) = session_activity(&notification.update) {
+                                let prompt_in_flight = prompt_response_tx
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|guard| guard.is_some());
+                                listener(AcpLiveNotification {
+                                    activity,
+                                    prompt_in_flight,
+                                });
+                            }
+                        }
                         match &notification.update {
                             SessionUpdate::CurrentModeUpdate(update) => {
                                 if let Some(mode) = resolve_mode(
@@ -1937,7 +1951,9 @@ fn messages_to_prompt(messages: &[Message], handoff_memo: Option<String>) -> Vec
     for content in &message.content {
         match content {
             MessageContent::Text(text) => {
-                current_prompt_blocks.push(ContentBlock::Text(TextContent::new(text.text.clone())));
+                if let Some(cleaned) = crate::acp::strip_turn_context_blocks(&text.text) {
+                    current_prompt_blocks.push(ContentBlock::Text(TextContent::new(cleaned)));
+                }
             }
             MessageContent::Image(image) => {
                 current_prompt_blocks.push(ContentBlock::Image(ImageContent::new(
@@ -2035,6 +2051,58 @@ fn acp_content_annotations(content: &ContentBlock) -> Option<&AcpAnnotations> {
         ContentBlock::Audio(content) => content.annotations.as_ref(),
         ContentBlock::ResourceLink(content) => content.annotations.as_ref(),
         ContentBlock::Resource(content) => content.annotations.as_ref(),
+        _ => None,
+    }
+}
+
+fn tool_call_content_text(content: &[ToolCallContent]) -> Option<String> {
+    let parts: Vec<String> = content
+        .iter()
+        .filter_map(|item| match item {
+            ToolCallContent::Content(inner) => match &inner.content {
+                ContentBlock::Text(TextContent { text, .. }) => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn session_activity(update: &SessionUpdate) -> Option<AcpSessionActivity> {
+    let text = |chunk: &ContentChunk| match &chunk.content {
+        ContentBlock::Text(TextContent { text, .. }) => crate::acp::strip_turn_context_blocks(text),
+        _ => None,
+    };
+    match update {
+        SessionUpdate::UserMessageChunk(chunk) => text(chunk).map(AcpSessionActivity::UserMessage),
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            text(chunk).map(AcpSessionActivity::AgentMessage)
+        }
+        SessionUpdate::AgentThoughtChunk(chunk) => {
+            text(chunk).map(AcpSessionActivity::AgentThought)
+        }
+        SessionUpdate::ToolCall(tool_call) => Some(AcpSessionActivity::ToolCall {
+            id: tool_call.tool_call_id.0.to_string(),
+            title: tool_call.title.clone(),
+            input: tool_call.raw_input.clone(),
+        }),
+        SessionUpdate::ToolCallUpdate(update) => {
+            let status = update.fields.status?;
+            if !matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                return None;
+            }
+            Some(AcpSessionActivity::ToolCallFinished {
+                id: update.tool_call_id.0.to_string(),
+                title: update.fields.title.clone(),
+                is_error: matches!(status, ToolCallStatus::Failed),
+                output: update
+                    .fields
+                    .content
+                    .as_deref()
+                    .and_then(tool_call_content_text),
+            })
+        }
         _ => None,
     }
 }
@@ -2386,6 +2454,63 @@ mod tests {
 
     use test_case::test_case;
 
+    #[test]
+    fn live_activity_maps_session_updates() {
+        let text = ContentChunk::new(ContentBlock::Text(TextContent::new("hello")));
+        assert_eq!(
+            session_activity(&SessionUpdate::UserMessageChunk(text.clone())),
+            Some(AcpSessionActivity::UserMessage("hello".to_string()))
+        );
+        assert_eq!(
+            session_activity(&SessionUpdate::AgentMessageChunk(text.clone())),
+            Some(AcpSessionActivity::AgentMessage("hello".to_string()))
+        );
+        assert_eq!(
+            session_activity(&SessionUpdate::AgentThoughtChunk(text)),
+            Some(AcpSessionActivity::AgentThought("hello".to_string()))
+        );
+
+        let call = agent_client_protocol::schema::v1::ToolCall::new("call-1", "shell")
+            .status(ToolCallStatus::InProgress)
+            .raw_input(serde_json::json!({"cmd": "ls"}));
+        assert_eq!(
+            session_activity(&SessionUpdate::ToolCall(call)),
+            Some(AcpSessionActivity::ToolCall {
+                id: "call-1".to_string(),
+                title: "shell".to_string(),
+                input: Some(serde_json::json!({"cmd": "ls"})),
+            })
+        );
+
+        use agent_client_protocol::schema::v1::{ToolCallUpdate, ToolCallUpdateFields};
+        let in_progress = ToolCallUpdate::new(
+            "call-1",
+            ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
+        );
+        assert_eq!(
+            session_activity(&SessionUpdate::ToolCallUpdate(in_progress)),
+            None
+        );
+        let failed = ToolCallUpdate::new(
+            "call-1",
+            ToolCallUpdateFields::new()
+                .title("shell (failed)")
+                .status(ToolCallStatus::Failed)
+                .content(vec![ToolCallContent::from(ContentBlock::Text(
+                    TextContent::new("boom"),
+                ))]),
+        );
+        assert_eq!(
+            session_activity(&SessionUpdate::ToolCallUpdate(failed)),
+            Some(AcpSessionActivity::ToolCallFinished {
+                id: "call-1".to_string(),
+                title: Some("shell (failed)".to_string()),
+                is_error: true,
+                output: Some("boom".to_string()),
+            })
+        );
+    }
+
     fn prompt_text(block: &ContentBlock) -> &str {
         match block {
             ContentBlock::Text(text) => &text.text,
@@ -2581,6 +2706,23 @@ mod tests {
         assert!(memo.contains("tool_response: file contents"));
         assert!(memo.contains("Current user request follows."));
         assert_eq!(prompt_text(&blocks[1]), "continue from there");
+    }
+
+    #[tokio::test]
+    async fn messages_to_prompt_strips_merged_turn_context_blocks() {
+        let messages = vec![Message::user()
+            .with_text("inspect src/lib.rs")
+            .with_text(
+                "<turn-context>\n<working-directory>/repo</working-directory>\n</turn-context>",
+            )
+            .with_text("hello <turn-context>inline</turn-context> there")];
+
+        let blocks = prompt_with_handoff(&messages).await;
+
+        assert_eq!(
+            blocks.iter().map(prompt_text).collect::<Vec<_>>(),
+            vec!["inspect src/lib.rs", "hello  there"]
+        );
     }
 
     #[tokio::test]
