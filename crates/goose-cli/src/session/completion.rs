@@ -251,6 +251,14 @@ impl GooseCompleter {
                 .iter()
                 .map(|command| format!("/{}", command.name)),
         );
+        commands.extend(
+            self.completion_cache
+                .read()
+                .unwrap()
+                .agent_commands
+                .iter()
+                .map(|command| format!("/{}", command.name)),
+        );
         commands.sort();
         commands.dedup();
 
@@ -693,6 +701,27 @@ mod tests {
         // Test no match
         let (_pos, candidates) = completer.complete_slash_commands("/nonexistent").unwrap();
         assert_eq!(candidates.len(), 0);
+    }
+
+    #[test]
+    fn completes_agent_commands() {
+        let cache = create_test_cache();
+        cache
+            .write()
+            .unwrap()
+            .agent_commands
+            .push(goose::acp::AcpCommand {
+                name: "telephone".to_string(),
+                description: "Copier cette session dans un salon Matrix".to_string(),
+                input_hint: None,
+            });
+        let completer = GooseCompleter::new(cache);
+
+        let (pos, candidates) = completer.complete_slash_commands("/tel").unwrap();
+        assert_eq!(pos, 0);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].display, "/telephone");
+        assert_eq!(candidates[0].replacement, "/telephone ");
     }
 
     #[test]

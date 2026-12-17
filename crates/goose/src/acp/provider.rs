@@ -1,13 +1,13 @@
 use agent_client_protocol::schema::v1::{
-    Annotations as AcpAnnotations, ClientCapabilities, CloseSessionRequest, ContentBlock,
-    ContentChunk, EnvVariable, HttpHeader, ImageContent, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, McpCapabilities, McpServer, McpServerHttp, McpServerStdio,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, Role as AcpRole, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, ToolCallContent, ToolCallStatus, ToolKind,
+    Annotations as AcpAnnotations, AvailableCommand, AvailableCommandInput, ClientCapabilities,
+    CloseSessionRequest, ContentBlock, ContentChunk, EnvVariable, HttpHeader, ImageContent,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, McpCapabilities,
+    McpServer, McpServerHttp, McpServerStdio, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    Role as AcpRole, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionModeState,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, ToolCallContent, ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo};
@@ -34,7 +34,8 @@ use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt 
 
 use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_token_cost};
 use crate::acp::{
-    map_permission_response, AcpLiveNotification, AcpSessionActivity, PermissionDecision,
+    map_permission_response, AcpCommand, AcpLiveNotification, AcpSessionActivity,
+    PermissionDecision,
 };
 use crate::config::{Config, ExtensionConfig, GooseMode};
 use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY};
@@ -865,7 +866,14 @@ impl Provider for AcpProvider {
             return Ok(Box::pin(futures::stream::empty()));
         }
 
-        let claim = self.claim_handoff_context(messages);
+        let claim = if prompt_is_slash_command(&current_prompt_blocks) {
+            HandoffContextClaim {
+                first_prompt: false,
+                include_context: false,
+            }
+        } else {
+            self.claim_handoff_context(messages)
+        };
         let mut handoff_claim_guard =
             HandoffContextClaimGuard::new(self.handoff_context_sent.clone(), claim.first_prompt);
         let memo = if claim.include_context {
@@ -1109,6 +1117,9 @@ impl Provider for AcpProvider {
 
 impl Drop for AcpProvider {
     fn drop(&mut self) {
+        if let Ok(session) = self.session.lock() {
+            crate::acp::clear_available_commands(session.id.0.as_ref());
+        }
         self.tx.take();
         let _cancel_tx = self.cancel_tx.take();
         if let Some(h) = self.loop_thread.take() {
@@ -1270,6 +1281,14 @@ impl AcpClientLoop {
                             }
                             SessionUpdate::UsageUpdate(usage) => {
                                 context_size.store(usage.size, Ordering::Relaxed);
+                            }
+                            SessionUpdate::AvailableCommandsUpdate(update) => {
+                                let commands =
+                                    update.available_commands.iter().map(acp_command).collect();
+                                crate::acp::set_available_commands(
+                                    notification.session_id.0.as_ref(),
+                                    commands,
+                                );
                             }
                             _ => {}
                         }
@@ -1549,7 +1568,9 @@ async fn handle_requests(
     let client_capabilities = ClientCapabilities::new();
     let init_response: InitializeResponse = cx
         .send_request(
-            InitializeRequest::new(ProtocolVersion::V1).client_capabilities(client_capabilities),
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_capabilities(client_capabilities)
+                .client_info(Implementation::new("goose", env!("CARGO_PKG_VERSION"))),
         )
         .block_task()
         .await
@@ -1586,7 +1607,18 @@ async fn handle_requests(
                     .await;
                 let result = match session {
                     Ok(session) => {
-                        *session_state.active_id.lock().unwrap() = Some(session.session_id.clone());
+                        let previous_session_id = session_state
+                            .active_id
+                            .lock()
+                            .unwrap()
+                            .replace(session.session_id.clone());
+                        if let Some(previous_id) = previous_session_id {
+                            crate::acp::forget_available_commands(previous_id.0.as_ref());
+                        }
+                        if crate::acp::available_commands(session.session_id.0.as_ref()).is_empty()
+                        {
+                            crate::acp::clear_available_commands(session.session_id.0.as_ref());
+                        }
                         session_ids.push(session.session_id.clone());
                         if let Some(config_options) = session.config_options.as_deref() {
                             publish_effort_state(&session_state.effort, config_options);
@@ -1613,6 +1645,11 @@ async fn handle_requests(
                     .lock()
                     .unwrap()
                     .replace(session_id.clone());
+                let previous_commands = previous_session_id
+                    .as_ref()
+                    .map(|id| crate::acp::available_commands(id.0.as_ref()))
+                    .unwrap_or_default();
+                crate::acp::clear_available_commands(session_id.0.as_ref());
                 let previous_effort_state = replace_effort_state(&session_state.effort, None);
                 let result = if supports_load {
                     let mcp_servers =
@@ -1649,6 +1686,12 @@ async fn handle_requests(
                         apply_session_mode(&config, &goose_mode, &cx, session).await
                     }
                     Err(error) => {
+                        if let Some(previous_id) = &previous_session_id {
+                            crate::acp::set_available_commands(
+                                previous_id.0.as_ref(),
+                                previous_commands,
+                            );
+                        }
                         *session_state.active_id.lock().unwrap() = previous_session_id;
                         replace_effort_state(&session_state.effort, previous_effort_state);
                         Err(error)
@@ -2067,6 +2110,28 @@ fn tool_call_content_text(content: &[ToolCallContent]) -> Option<String> {
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn acp_command(command: &AvailableCommand) -> AcpCommand {
+    let input_hint = match &command.input {
+        Some(AvailableCommandInput::Unstructured(input)) => Some(input.hint.clone()),
+        _ => None,
+    };
+    AcpCommand {
+        name: command.name.clone(),
+        description: command.description.clone(),
+        input_hint,
+    }
+}
+
+fn prompt_is_slash_command(blocks: &[ContentBlock]) -> bool {
+    blocks
+        .first()
+        .and_then(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.trim_start().starts_with('/')),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 fn session_activity(update: &SessionUpdate) -> Option<AcpSessionActivity> {
@@ -2508,6 +2573,83 @@ mod tests {
                 is_error: true,
                 output: Some("boom".to_string()),
             })
+        );
+    }
+
+    #[test]
+    fn acp_command_keeps_description_and_input_hint() {
+        use agent_client_protocol::schema::v1::UnstructuredCommandInput;
+
+        let advertised = AvailableCommand::new("telephone", "Copier la session").input(
+            AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+                "un titre, puis qui inviter",
+            )),
+        );
+
+        assert_eq!(
+            acp_command(&advertised),
+            AcpCommand {
+                name: "telephone".to_string(),
+                description: "Copier la session".to_string(),
+                input_hint: Some("un titre, puis qui inviter".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn detects_slash_command_prompts() {
+        let command = vec![ContentBlock::Text(TextContent::new(
+            "  /telephone @patrick:maison",
+        ))];
+        let chat = vec![ContentBlock::Text(TextContent::new("bonjour"))];
+
+        assert!(prompt_is_slash_command(&command));
+        assert!(!prompt_is_slash_command(&chat));
+    }
+
+    #[tokio::test]
+    async fn slash_command_prompt_skips_handoff_memo_until_next_turn() {
+        use futures::StreamExt;
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let (provider, model) = test_provider_with_tx(Some(tx));
+        let messages = vec![
+            Message::assistant().with_text("prior answer"),
+            Message::user().with_text("/telephone Faire les courses @patrick:maison"),
+        ];
+        let (content_tx, content_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            if let Some(ClientRequest::Prompt {
+                content,
+                response_tx,
+                ..
+            }) = rx.recv().await
+            {
+                let _ = content_tx.send(content);
+                let _ = response_tx
+                    .send(AcpUpdate::Complete(StopReason::EndTurn, None))
+                    .await;
+            }
+        });
+
+        let mut stream = provider.stream(&model, "", &messages, &[]).await.unwrap();
+        assert!(stream.next().await.is_none());
+        server.await.unwrap();
+
+        let content = content_rx.await.unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(
+            prompt_text(&content[0]),
+            "/telephone Faire les courses @patrick:maison"
+        );
+
+        let next_claim = provider.claim_handoff_context(&[
+            Message::assistant().with_text("prior answer"),
+            Message::user().with_text("next request"),
+        ]);
+        assert!(
+            next_claim.include_context,
+            "a slash command must not consume the handoff context"
         );
     }
 

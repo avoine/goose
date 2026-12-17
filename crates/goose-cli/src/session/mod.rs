@@ -286,6 +286,7 @@ pub struct CompletionCache {
     pub provider_names: Vec<String>,
     pub provider_models: HashMap<String, Vec<String>>,
     pub current_session_provider: String,
+    pub agent_commands: Vec<goose::acp::AcpCommand>,
     pub last_updated: Instant,
     pub hint_status: HintStatus,
 }
@@ -298,6 +299,7 @@ impl CompletionCache {
             provider_names: Vec::new(),
             provider_models: HashMap::new(),
             current_session_provider: String::new(),
+            agent_commands: Vec::new(),
             last_updated: Instant::now(),
             hint_status: HintStatus::Default,
         }
@@ -638,8 +640,16 @@ impl CliSession {
             .create_external_printer()
             .ok()
             .map(|printer| Box::new(printer) as Box<dyn rustyline::ExternalPrinter + Send>);
-        let _live_updates =
-            (self.output_format == "text").then(|| live::LiveUpdates::start(external_printer));
+        let _live_updates = (self.output_format == "text")
+            .then(|| live::LiveUpdates::start(external_printer, self.completion_cache.clone()));
+        if let Ok(provider) = self.services.provider(&self.session_id).await {
+            if let Some(provider_session_id) = provider.provider_session_id() {
+                let commands = goose::acp::available_commands(&provider_session_id);
+                if let Ok(mut cache) = self.completion_cache.write() {
+                    cache.agent_commands = commands;
+                }
+            }
+        }
 
         // Attach before the first prompt so session/load replays the shared
         // history into the live view and idle broadcasts are shown.
@@ -1868,7 +1878,12 @@ impl CliSession {
             .list_prompts(CancellationToken::default())
             .await;
         let all_providers = goose::providers::providers().await;
-        let session_provider = services.provider(session_id).await?.get_name().to_string();
+        let provider = services.provider(session_id).await?;
+        let session_provider = provider.get_name().to_string();
+        let agent_commands = provider
+            .provider_session_id()
+            .map(|provider_session_id| goose::acp::available_commands(&provider_session_id))
+            .unwrap_or_default();
 
         let provider_ids: Vec<String> = all_providers.iter().map(|(m, _)| m.name.clone()).collect();
         let inventory_models: HashMap<String, Vec<String>> = {
@@ -1920,6 +1935,7 @@ impl CliSession {
 
         cache.provider_names = all_providers.iter().map(|(m, _)| m.name.clone()).collect();
         cache.current_session_provider = session_provider;
+        cache.agent_commands = agent_commands;
         cache.provider_models.clear();
         for (metadata, _) in &all_providers {
             let mut models = inventory_models

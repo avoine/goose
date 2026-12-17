@@ -1,5 +1,6 @@
 mod common;
 mod handoff;
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use crate::conversation::TURN_CONTEXT_TAG;
@@ -64,6 +65,68 @@ pub fn set_live_update_listener(listener: Option<AcpLiveListener>) {
 
 pub(crate) fn live_update_listener() -> Option<AcpLiveListener> {
     LIVE_LISTENER.read().ok().and_then(|guard| guard.clone())
+}
+
+/// A slash command advertised by an ACP agent in `session/update` →
+/// `available_commands_update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpCommand {
+    pub name: String,
+    pub description: String,
+    pub input_hint: Option<String>,
+}
+
+pub type AcpCommandsListener = Arc<dyn Fn(Vec<AcpCommand>) + Send + Sync>;
+
+static AVAILABLE_COMMANDS: LazyLock<RwLock<HashMap<String, Vec<AcpCommand>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+static COMMANDS_LISTENER: LazyLock<RwLock<Option<AcpCommandsListener>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Install a process-wide listener for the active ACP session's slash commands.
+pub fn set_commands_listener(listener: Option<AcpCommandsListener>) {
+    if let Ok(mut guard) = COMMANDS_LISTENER.write() {
+        *guard = listener;
+    }
+}
+
+fn commands_listener() -> Option<AcpCommandsListener> {
+    COMMANDS_LISTENER
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+/// The slash commands last advertised by the ACP agent for `session_id`.
+pub fn available_commands(session_id: &str) -> Vec<AcpCommand> {
+    AVAILABLE_COMMANDS
+        .read()
+        .ok()
+        .and_then(|commands| commands.get(session_id).cloned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_available_commands(session_id: &str, commands: Vec<AcpCommand>) {
+    if let Ok(mut map) = AVAILABLE_COMMANDS.write() {
+        map.insert(session_id.to_owned(), commands.clone());
+    }
+    if let Some(listener) = commands_listener() {
+        listener(commands);
+    }
+}
+
+pub(crate) fn clear_available_commands(session_id: &str) {
+    forget_available_commands(session_id);
+    if let Some(listener) = commands_listener() {
+        listener(Vec::new());
+    }
+}
+
+pub(crate) fn forget_available_commands(session_id: &str) {
+    if let Ok(mut map) = AVAILABLE_COMMANDS.write() {
+        map.remove(session_id);
+    }
 }
 
 /// Removes goose's `<turn-context>` blocks from text that is about to be sent

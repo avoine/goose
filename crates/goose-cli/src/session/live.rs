@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use goose::acp::{AcpLiveNotification, AcpSessionActivity};
 use rustyline::ExternalPrinter;
 
-use super::output;
+use super::{output, CompletionCache};
 
 enum LiveMessage {
     Update(AcpLiveNotification),
@@ -22,11 +22,19 @@ pub(super) struct LiveUpdates {
 }
 
 impl LiveUpdates {
-    pub(super) fn start(external_printer: Option<Box<dyn ExternalPrinter + Send>>) -> Self {
+    pub(super) fn start(
+        external_printer: Option<Box<dyn ExternalPrinter + Send>>,
+        completion_cache: Arc<std::sync::RwLock<CompletionCache>>,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let listener_sender = sender.clone();
         goose::acp::set_live_update_listener(Some(Arc::new(move |notification| {
             let _ = listener_sender.send(LiveMessage::Update(notification));
+        })));
+        goose::acp::set_commands_listener(Some(Arc::new(move |commands| {
+            if let Ok(mut cache) = completion_cache.write() {
+                cache.agent_commands = commands;
+            }
         })));
         let printer = LivePrinter {
             external: external_printer,
@@ -55,6 +63,7 @@ impl LiveUpdates {
 impl Drop for LiveUpdates {
     fn drop(&mut self) {
         goose::acp::set_live_update_listener(None);
+        goose::acp::set_commands_listener(None);
         self.sender.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

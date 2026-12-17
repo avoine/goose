@@ -252,6 +252,7 @@ pub fn get_input(
         rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
     );
 
+    let slash_commands_cache = completion_cache.clone();
     editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::Char('c'), rustyline::Modifiers::CTRL),
         rustyline::EventHandler::Conditional(Box::new(CtrlCHandler::new(completion_cache))),
@@ -296,13 +297,25 @@ pub fn get_input(
     }
 
     // Handle slash commands
-    match handle_slash_command(&input) {
+    let agent_commands = slash_commands_cache
+        .read()
+        .map(|cache| cache.agent_commands.clone())
+        .unwrap_or_default();
+    match handle_slash_command_with_agent_commands(&input, &agent_commands) {
         Some(result) => Ok(result),
         None => Ok(InputResult::Message(input.trim().to_string())),
     }
 }
 
+#[cfg(test)]
 fn handle_slash_command(input: &str) -> Option<InputResult> {
+    handle_slash_command_with_agent_commands(input, &[])
+}
+
+fn handle_slash_command_with_agent_commands(
+    input: &str,
+    agent_commands: &[goose::acp::AcpCommand],
+) -> Option<InputResult> {
     let input = input.trim();
 
     // Command prefix constants
@@ -326,7 +339,7 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
     match input {
         "/exit" | "/quit" => Some(InputResult::Exit),
         "/?" | "/help" => {
-            print_help();
+            print_help(agent_commands);
             print_editor_help();
             Some(InputResult::Retry)
         }
@@ -503,7 +516,7 @@ fn parse_prompt_command(args: &str) -> Option<InputResult> {
     Some(InputResult::PromptCommand(options))
 }
 
-fn help_text() -> String {
+fn help_text_with_agent_commands(agent_commands: &[goose::acp::AcpCommand]) -> String {
     let modes = GooseMode::VARIANTS.join(", ");
     let newline_key = get_newline_key().to_ascii_uppercase();
     let additional_builtin_help = additional_builtin_help();
@@ -511,6 +524,23 @@ fn help_text() -> String {
         String::new()
     } else {
         format!("{additional_builtin_help}\n")
+    };
+    let agent_command_help = if agent_commands.is_empty() {
+        String::new()
+    } else {
+        let commands = agent_commands
+            .iter()
+            .map(|command| {
+                let input_hint = command
+                    .input_hint
+                    .as_deref()
+                    .map(|hint| format!(" {hint}"))
+                    .unwrap_or_default();
+                format!("/{}{} - {}", command.name, input_hint, command.description)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\nAgent commands:\n{commands}\n")
     };
 
     format!(
@@ -535,7 +565,7 @@ fn help_text() -> String {
 /clear - Clears the current chat history
 /new - Start a fresh session in this process, keeping the current provider, model and extensions
 /rename <name> - Rename the current session
-
+{agent_command_help}
 Navigation:
 Enter - Send message
 Ctrl+{newline_key} - Add a newline (configurable via GOOSE_CLI_NEWLINE_KEY)
@@ -557,8 +587,8 @@ fn additional_builtin_help() -> String {
         .join("\n")
 }
 
-fn print_help() {
-    println!("{}", help_text());
+fn print_help(agent_commands: &[goose::acp::AcpCommand]) {
+    println!("{}", help_text_with_agent_commands(agent_commands));
 }
 
 /// Extract recent messages for editor context
@@ -738,7 +768,7 @@ mod tests {
 
     #[test]
     fn help_lists_builtin_agent_commands() {
-        let help = help_text();
+        let help = help_text_with_agent_commands(&[]);
 
         for command in goose::agents::execute_commands::list_commands() {
             assert!(
@@ -747,6 +777,24 @@ mod tests {
                 command.name
             );
         }
+    }
+
+    #[test]
+    fn help_lists_agent_commands_with_input_hint() {
+        let help = help_text_with_agent_commands(&[goose::acp::AcpCommand {
+            name: "telephone".to_string(),
+            description: "Copier cette session dans un salon Matrix".to_string(),
+            input_hint: Some("un titre, puis qui inviter".to_string()),
+        }]);
+
+        assert!(help.contains(
+            "/telephone un titre, puis qui inviter - Copier cette session dans un salon Matrix"
+        ));
+    }
+
+    #[test]
+    fn telephone_is_forwarded_to_the_acp_agent() {
+        assert!(handle_slash_command("/telephone Faire les courses @patrick:maison").is_none());
     }
 
     #[test]
