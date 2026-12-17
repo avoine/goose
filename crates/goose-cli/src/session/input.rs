@@ -8,6 +8,8 @@ use goose::config::{Config, GooseMode};
 use rustyline::Editor;
 use shlex;
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::io::IsTerminal;
 use std::sync::Arc;
 use strum::VariantNames;
 
@@ -83,6 +85,80 @@ impl rustyline::ConditionalEventHandler for CtrlCHandler {
 
             Some(rustyline::Cmd::Repaint)
         }
+    }
+}
+
+/// Suspends goose on Ctrl+Z.
+///
+/// Sending SIGTSTP to the process group races with the terminal cleanup in
+/// multi-threaded processes: the signal can be handled by another thread, so
+/// this thread re-enters raw mode before the stop takes effect. The shell then
+/// restores its own terminal mode while goose is stopped, and after `fg` goose
+/// stays in cooked mode, where Enter arrives as Ctrl+J (a newline binding) and
+/// prompts can no longer be submitted. Raising SIGTSTP on this thread blocks
+/// until SIGCONT, so raw mode is only re-entered after the resume.
+#[cfg(unix)]
+struct SuspendHandler {
+    cooked_termios: libc::termios,
+}
+
+#[cfg(unix)]
+impl SuspendHandler {
+    fn capture() -> Option<Self> {
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        let mut cooked_termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut cooked_termios) } == 0 {
+            Some(Self { cooked_termios })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+const BRACKETED_PASTE_OFF: &[u8] = b"\x1b[?2004l";
+#[cfg(unix)]
+const BRACKETED_PASTE_ON: &[u8] = b"\x1b[?2004h";
+
+#[cfg(unix)]
+fn write_terminal_sequence(bytes: &[u8]) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(bytes);
+    let _ = stdout.flush();
+}
+
+#[cfg(unix)]
+impl rustyline::ConditionalEventHandler for SuspendHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        let mut raw_termios = unsafe { std::mem::zeroed() };
+        let has_raw = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut raw_termios) } == 0;
+
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &self.cooked_termios);
+        }
+        write_terminal_sequence(BRACKETED_PASTE_OFF);
+        unsafe {
+            libc::raise(libc::SIGTSTP);
+        }
+        if has_raw {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &raw_termios);
+            }
+        }
+        write_terminal_sequence(BRACKETED_PASTE_ON);
+        unsafe {
+            libc::raise(libc::SIGWINCH);
+        }
+        Some(rustyline::Cmd::Repaint)
     }
 }
 
@@ -180,6 +256,14 @@ pub fn get_input(
         rustyline::KeyEvent(rustyline::KeyCode::Char('c'), rustyline::Modifiers::CTRL),
         rustyline::EventHandler::Conditional(Box::new(CtrlCHandler::new(completion_cache))),
     );
+
+    #[cfg(unix)]
+    if let Some(suspend_handler) = SuspendHandler::capture() {
+        editor.bind_sequence(
+            rustyline::KeyEvent(rustyline::KeyCode::Char('z'), rustyline::Modifiers::CTRL),
+            rustyline::EventHandler::Conditional(Box::new(suspend_handler)),
+        );
+    }
 
     let input = match read_paste_aware_input(editor, paste_state) {
         Ok(text) => text,
