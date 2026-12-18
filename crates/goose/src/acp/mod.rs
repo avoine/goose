@@ -76,29 +76,14 @@ pub struct AcpCommand {
     pub input_hint: Option<String>,
 }
 
-pub type AcpCommandsListener = Arc<dyn Fn(Vec<AcpCommand>) + Send + Sync>;
-
 static AVAILABLE_COMMANDS: LazyLock<RwLock<HashMap<String, Vec<AcpCommand>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-static COMMANDS_LISTENER: LazyLock<RwLock<Option<AcpCommandsListener>>> =
-    LazyLock::new(|| RwLock::new(None));
-
-/// Install a process-wide listener for the active ACP session's slash commands.
-pub fn set_commands_listener(listener: Option<AcpCommandsListener>) {
-    if let Ok(mut guard) = COMMANDS_LISTENER.write() {
-        *guard = listener;
-    }
-}
-
-fn commands_listener() -> Option<AcpCommandsListener> {
-    COMMANDS_LISTENER
-        .read()
-        .ok()
-        .and_then(|guard| guard.clone())
-}
-
 /// The slash commands last advertised by the ACP agent for `session_id`.
+///
+/// Commands are kept per agent session and never cleared: a session may be
+/// shared by several providers (a model switch reloads the same agent session),
+/// and the agent re-advertises its commands whenever they change.
 pub fn available_commands(session_id: &str) -> Vec<AcpCommand> {
     AVAILABLE_COMMANDS
         .read()
@@ -107,25 +92,9 @@ pub fn available_commands(session_id: &str) -> Vec<AcpCommand> {
         .unwrap_or_default()
 }
 
-pub(crate) fn set_available_commands(session_id: &str, commands: Vec<AcpCommand>) {
+pub fn set_available_commands(session_id: &str, commands: Vec<AcpCommand>) {
     if let Ok(mut map) = AVAILABLE_COMMANDS.write() {
-        map.insert(session_id.to_owned(), commands.clone());
-    }
-    if let Some(listener) = commands_listener() {
-        listener(commands);
-    }
-}
-
-pub(crate) fn clear_available_commands(session_id: &str) {
-    forget_available_commands(session_id);
-    if let Some(listener) = commands_listener() {
-        listener(Vec::new());
-    }
-}
-
-pub(crate) fn forget_available_commands(session_id: &str) {
-    if let Ok(mut map) = AVAILABLE_COMMANDS.write() {
-        map.remove(session_id);
+        map.insert(session_id.to_owned(), commands);
     }
 }
 
@@ -139,11 +108,11 @@ pub(crate) fn strip_turn_context_blocks(text: &str) -> Option<String> {
     let mut rest = text;
     let mut removed = false;
     while let Some((before, after_open)) = rest.split_once(&open) {
-        out.push_str(before);
-        rest = match after_open.split_once(&close) {
-            Some((_, after_close)) => after_close,
-            None => "",
+        let Some((_, after_close)) = after_open.split_once(&close) else {
+            break;
         };
+        out.push_str(before);
+        rest = after_close;
         removed = true;
     }
     out.push_str(rest);
@@ -186,6 +155,22 @@ pub(crate) fn is_auth_required(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_turn_context_keeps_text_after_an_unclosed_tag() {
+        assert_eq!(
+            strip_turn_context_blocks("see the <turn-context> tag in goose"),
+            Some("see the <turn-context> tag in goose".to_string())
+        );
+        assert_eq!(
+            strip_turn_context_blocks("a <turn-context>x</turn-context>b <turn-context> c"),
+            Some("a b <turn-context> c".to_string())
+        );
+        assert_eq!(
+            strip_turn_context_blocks("<turn-context>only</turn-context>"),
+            None
+        );
+    }
 
     #[test]
     fn configured_model_is_not_reused_for_another_provider() {

@@ -299,7 +299,7 @@ pub fn get_input(
     // Handle slash commands
     let agent_commands = slash_commands_cache
         .read()
-        .map(|cache| cache.agent_commands.clone())
+        .map(|cache| cache.agent_commands())
         .unwrap_or_default();
     match handle_slash_command_with_agent_commands(&input, &agent_commands) {
         Some(result) => Ok(result),

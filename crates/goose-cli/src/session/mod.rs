@@ -270,6 +270,7 @@ pub struct CliSession {
     /// gate.
     extension_loading: Option<AbortOnDropHandle<Result<Vec<ExtensionFailure>>>>,
     loading_announced: bool,
+    show_history: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,7 +287,9 @@ pub struct CompletionCache {
     pub provider_names: Vec<String>,
     pub provider_models: HashMap<String, Vec<String>>,
     pub current_session_provider: String,
-    pub agent_commands: Vec<goose::acp::AcpCommand>,
+    /// The provider-side session whose agent-advertised slash commands are
+    /// offered for completion and listed in `/help`.
+    pub agent_session_id: Option<String>,
     pub last_updated: Instant,
     pub hint_status: HintStatus,
 }
@@ -299,10 +302,17 @@ impl CompletionCache {
             provider_names: Vec::new(),
             provider_models: HashMap::new(),
             current_session_provider: String::new(),
-            agent_commands: Vec::new(),
+            agent_session_id: None,
             last_updated: Instant::now(),
             hint_status: HintStatus::Default,
         }
+    }
+
+    pub fn agent_commands(&self) -> Vec<goose::acp::AcpCommand> {
+        self.agent_session_id
+            .as_deref()
+            .map(goose::acp::available_commands)
+            .unwrap_or_default()
     }
 }
 
@@ -356,6 +366,24 @@ impl CliSession {
             stats,
             extension_loading,
             loading_announced: false,
+            show_history: false,
+        }
+    }
+
+    /// Show the conversation so far when the interactive session starts. ACP
+    /// providers replay it from the agent's `session/load`; otherwise the local
+    /// history is rendered.
+    pub fn show_history_on_start(&mut self) {
+        self.show_history = true;
+    }
+
+    async fn sync_agent_session_id(&self) {
+        let agent_session_id = match self.services.provider(&self.session_id).await {
+            Ok(provider) => provider.provider_session_id(),
+            Err(_) => None,
+        };
+        if let Ok(mut cache) = self.completion_cache.write() {
+            cache.agent_session_id = agent_session_id;
         }
     }
 
@@ -640,31 +668,32 @@ impl CliSession {
             .create_external_printer()
             .ok()
             .map(|printer| Box::new(printer) as Box<dyn rustyline::ExternalPrinter + Send>);
-        let _live_updates = (self.output_format == "text")
-            .then(|| live::LiveUpdates::start(external_printer, self.completion_cache.clone()));
-        if let Ok(provider) = self.services.provider(&self.session_id).await {
-            if let Some(provider_session_id) = provider.provider_session_id() {
-                let commands = goose::acp::available_commands(&provider_session_id);
-                if let Ok(mut cache) = self.completion_cache.write() {
-                    cache.agent_commands = commands;
-                }
-            }
-        }
+        let live_updates =
+            (self.output_format == "text").then(|| live::LiveUpdates::start(external_printer));
 
-        // Attach before the first prompt so session/load replays the shared
-        // history into the live view and idle broadcasts are shown.
+        // Attach before the first prompt so idle broadcasts from the shared
+        // session are shown. session/load replays the shared history into the
+        // live view, which is only displayed when history was requested.
+        let mut history_replayed = false;
         if !self.messages.is_empty() {
-            if let Err(error) = self
+            if let Some(live) = &live_updates {
+                live.begin_replay(self.show_history);
+            }
+            let resumed = self
                 .services
                 .resume_provider_session(&self.session_id)
-                .await
-            {
+                .await;
+            if let Err(error) = &resumed {
                 tracing::warn!(%error, "Could not resume provider session at startup");
             }
-            if let Some(live) = &_live_updates {
-                live.flush();
+            if let Some(live) = &live_updates {
+                history_replayed = live.end_replay() && resumed.is_ok();
             }
         }
+        if self.show_history && !history_replayed {
+            self.render_message_history();
+        }
+        self.sync_agent_session_id().await;
 
         if let Some(prompt) = prompt {
             let msg = Message::user().with_text(&prompt);
@@ -706,6 +735,7 @@ impl CliSession {
                 })
                 .collect();
 
+            self.sync_agent_session_id().await;
             output::run_status_hook("waiting");
             program_status::report_idle();
             let input = input::get_input(&mut editor, Some(&conversation_strings))?;
@@ -1880,10 +1910,7 @@ impl CliSession {
         let all_providers = goose::providers::providers().await;
         let provider = services.provider(session_id).await?;
         let session_provider = provider.get_name().to_string();
-        let agent_commands = provider
-            .provider_session_id()
-            .map(|provider_session_id| goose::acp::available_commands(&provider_session_id))
-            .unwrap_or_default();
+        let agent_session_id = provider.provider_session_id();
 
         let provider_ids: Vec<String> = all_providers.iter().map(|(m, _)| m.name.clone()).collect();
         let inventory_models: HashMap<String, Vec<String>> = {
@@ -1935,7 +1962,7 @@ impl CliSession {
 
         cache.provider_names = all_providers.iter().map(|(m, _)| m.name.clone()).collect();
         cache.current_session_provider = session_provider;
-        cache.agent_commands = agent_commands;
+        cache.agent_session_id = agent_session_id;
         cache.provider_models.clear();
         for (metadata, _) in &all_providers {
             let mut models = inventory_models
@@ -1970,12 +1997,7 @@ impl CliSession {
     }
 
     /// Render all past messages from the session history
-    pub async fn render_message_history(&self) {
-        if let Ok(provider) = self.services.provider(&self.session_id).await {
-            if provider.get_name().ends_with("-acp") {
-                return;
-            }
-        }
+    fn render_message_history(&self) {
         let messages = self.messages.user_visible_messages();
         if messages.is_empty() {
             return;

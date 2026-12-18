@@ -866,7 +866,8 @@ impl Provider for AcpProvider {
             return Ok(Box::pin(futures::stream::empty()));
         }
 
-        let claim = if prompt_is_slash_command(&current_prompt_blocks) {
+        let advertised_commands = crate::acp::available_commands(session_id.0.as_ref());
+        let claim = if prompt_is_slash_command(&current_prompt_blocks, &advertised_commands) {
             HandoffContextClaim {
                 first_prompt: false,
                 include_context: false,
@@ -1117,9 +1118,6 @@ impl Provider for AcpProvider {
 
 impl Drop for AcpProvider {
     fn drop(&mut self) {
-        if let Ok(session) = self.session.lock() {
-            crate::acp::clear_available_commands(session.id.0.as_ref());
-        }
         self.tx.take();
         let _cancel_tx = self.cancel_tx.take();
         if let Some(h) = self.loop_thread.take() {
@@ -1607,18 +1605,7 @@ async fn handle_requests(
                     .await;
                 let result = match session {
                     Ok(session) => {
-                        let previous_session_id = session_state
-                            .active_id
-                            .lock()
-                            .unwrap()
-                            .replace(session.session_id.clone());
-                        if let Some(previous_id) = previous_session_id {
-                            crate::acp::forget_available_commands(previous_id.0.as_ref());
-                        }
-                        if crate::acp::available_commands(session.session_id.0.as_ref()).is_empty()
-                        {
-                            crate::acp::clear_available_commands(session.session_id.0.as_ref());
-                        }
+                        *session_state.active_id.lock().unwrap() = Some(session.session_id.clone());
                         session_ids.push(session.session_id.clone());
                         if let Some(config_options) = session.config_options.as_deref() {
                             publish_effort_state(&session_state.effort, config_options);
@@ -1645,11 +1632,6 @@ async fn handle_requests(
                     .lock()
                     .unwrap()
                     .replace(session_id.clone());
-                let previous_commands = previous_session_id
-                    .as_ref()
-                    .map(|id| crate::acp::available_commands(id.0.as_ref()))
-                    .unwrap_or_default();
-                crate::acp::clear_available_commands(session_id.0.as_ref());
                 let previous_effort_state = replace_effort_state(&session_state.effort, None);
                 let result = if supports_load {
                     let mcp_servers =
@@ -1686,12 +1668,6 @@ async fn handle_requests(
                         apply_session_mode(&config, &goose_mode, &cx, session).await
                     }
                     Err(error) => {
-                        if let Some(previous_id) = &previous_session_id {
-                            crate::acp::set_available_commands(
-                                previous_id.0.as_ref(),
-                                previous_commands,
-                            );
-                        }
                         *session_state.active_id.lock().unwrap() = previous_session_id;
                         replace_effort_state(&session_state.effort, previous_effort_state);
                         Err(error)
@@ -2124,14 +2100,19 @@ fn acp_command(command: &AvailableCommand) -> AcpCommand {
     }
 }
 
-fn prompt_is_slash_command(blocks: &[ContentBlock]) -> bool {
-    blocks
-        .first()
-        .and_then(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.trim_start().starts_with('/')),
-            _ => None,
-        })
-        .unwrap_or(false)
+fn prompt_is_slash_command(blocks: &[ContentBlock], commands: &[AcpCommand]) -> bool {
+    let Some(ContentBlock::Text(text)) = blocks.first() else {
+        return false;
+    };
+    let Some(name) = text
+        .text
+        .trim_start()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return false;
+    };
+    commands.iter().any(|command| command.name == name)
 }
 
 fn session_activity(update: &SessionUpdate) -> Option<AcpSessionActivity> {
@@ -2602,9 +2583,19 @@ mod tests {
             "  /telephone @patrick:maison",
         ))];
         let chat = vec![ContentBlock::Text(TextContent::new("bonjour"))];
+        let path = vec![ContentBlock::Text(TextContent::new(
+            "/home/me/app/src/main.rs panics on startup",
+        ))];
+        let commands = [AcpCommand {
+            name: "telephone".to_string(),
+            description: String::new(),
+            input_hint: None,
+        }];
 
-        assert!(prompt_is_slash_command(&command));
-        assert!(!prompt_is_slash_command(&chat));
+        assert!(prompt_is_slash_command(&command, &commands));
+        assert!(!prompt_is_slash_command(&chat, &commands));
+        assert!(!prompt_is_slash_command(&path, &commands));
+        assert!(!prompt_is_slash_command(&command, &[]));
     }
 
     #[tokio::test]
@@ -2613,6 +2604,14 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(2);
         let (provider, model) = test_provider_with_tx(Some(tx));
+        crate::acp::set_available_commands(
+            "test-session",
+            vec![AcpCommand {
+                name: "telephone".to_string(),
+                description: String::new(),
+                input_hint: None,
+            }],
+        );
         let messages = vec![
             Message::assistant().with_text("prior answer"),
             Message::user().with_text("/telephone Faire les courses @patrick:maison"),

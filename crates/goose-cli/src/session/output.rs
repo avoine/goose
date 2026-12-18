@@ -1334,8 +1334,25 @@ fn append_params(out: &mut String, value: Option<&Value>, depth: usize) {
     }
 }
 
+/// Strips terminal control sequences from every key and string in a value
+/// received from a remote client.
+fn sanitize_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(sanitize_terminal_output(text)),
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_value).collect()),
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, value)| (sanitize_terminal_output(key), sanitize_value(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 pub(super) fn render_live_tool_call(title: &str, input: Option<&Value>) -> String {
-    let parts = ToolNameParts::from(title);
+    let title = sanitize_terminal_line(title);
+    let parts = ToolNameParts::from(title.as_str());
     let header = match parts.extension_name {
         Some(extension_name) => format!(
             "  {} {} {}",
@@ -1348,7 +1365,7 @@ pub(super) fn render_live_tool_call(title: &str, input: Option<&Value>) -> Strin
         None => format!("  {} {}", style("▸").dim(), style(parts.tool_name).dim()),
     };
     let mut out = format!("\n  {}\n{}\n", style("─".repeat(40)).dim(), header);
-    append_params(&mut out, input, 1);
+    append_params(&mut out, input.map(sanitize_value).as_ref(), 1);
     out.push('\n');
     out
 }
@@ -1946,6 +1963,20 @@ mod tests {
     use serde_json::json;
     use std::env;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn live_tool_call_strips_remote_escape_sequences() {
+        let rendered = render_live_tool_call(
+            "shell\x1b]0;pwned\x07",
+            Some(&json!({"cmd\x1b[2J": "ls\x1b[31m -la", "args": ["a\x1b[1m"]})),
+        );
+
+        assert!(!rendered.contains("pwned"));
+        assert!(!rendered.contains("\x1b[2J"));
+        assert!(!rendered.contains("\x1b[31m"));
+        assert!(!rendered.contains("\x1b[1m"));
+        assert!(rendered.contains("ls -la"));
+    }
 
     #[test]
     fn recognizes_current_and_legacy_final_output_calls() {

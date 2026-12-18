@@ -255,7 +255,7 @@ impl GooseCompleter {
             self.completion_cache
                 .read()
                 .unwrap()
-                .agent_commands
+                .agent_commands()
                 .iter()
                 .map(|command| format!("/{}", command.name)),
         );
@@ -706,15 +706,23 @@ mod tests {
     #[test]
     fn completes_agent_commands() {
         let cache = create_test_cache();
-        cache
-            .write()
-            .unwrap()
-            .agent_commands
-            .push(goose::acp::AcpCommand {
+        goose::acp::set_available_commands(
+            "completes-agent-commands",
+            vec![goose::acp::AcpCommand {
                 name: "telephone".to_string(),
                 description: "Copier cette session dans un salon Matrix".to_string(),
                 input_hint: None,
-            });
+            }],
+        );
+        goose::acp::set_available_commands(
+            "another-agent-session",
+            vec![goose::acp::AcpCommand {
+                name: "telegram".to_string(),
+                description: String::new(),
+                input_hint: None,
+            }],
+        );
+        cache.write().unwrap().agent_session_id = Some("completes-agent-commands".to_string());
         let completer = GooseCompleter::new(cache);
 
         let (pos, candidates) = completer.complete_slash_commands("/tel").unwrap();

@@ -2055,7 +2055,7 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
     .await;
 
     if (resume || fork) && history {
-        session.render_message_history().await;
+        session.show_history_on_start();
     }
 
     let result = session.interactive(None).await;
