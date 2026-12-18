@@ -244,6 +244,7 @@ impl GooseCompleter {
             "/mode".to_string(),
             "/model".to_string(),
             "/new".to_string(),
+            "/sessions".to_string(),
             "/rename".to_string(),
         ];
         commands.extend(

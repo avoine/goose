@@ -693,6 +693,9 @@ impl CliSession {
         if self.show_history && !history_replayed {
             self.render_message_history();
         }
+        if self.messages.is_empty() && prompt.is_none() && live_updates.is_some() {
+            self.select_agent_session(true).await;
+        }
         self.sync_agent_session_id().await;
 
         if let Some(prompt) = prompt {
@@ -832,6 +835,10 @@ impl CliSession {
             InputResult::New => {
                 history.save(editor);
                 self.handle_new().await?;
+            }
+            InputResult::Sessions => {
+                history.save(editor);
+                self.select_agent_session(false).await;
             }
             InputResult::Rename(name) => {
                 history.save(editor);
@@ -1220,6 +1227,64 @@ impl CliSession {
             self.debug,
         );
         Ok(())
+    }
+
+    /// Lets the user join another session of the ACP agent behind this one.
+    /// At startup (`at_startup`) it stays silent unless the agent has other
+    /// sessions, so it only asks when there is a choice to make.
+    async fn select_agent_session(&mut self, at_startup: bool) {
+        let current = match self.services.provider(&self.session_id).await {
+            Ok(provider) => provider.provider_session_id(),
+            Err(_) => None,
+        };
+        let listed = match &current {
+            Some(current) => goose::acp::list_agent_sessions(current).await,
+            None => Err(anyhow::anyhow!(
+                "The current provider has no agent sessions"
+            )),
+        };
+        let others: Vec<goose::acp::AcpSessionSummary> = match listed {
+            Ok(sessions) => sessions
+                .into_iter()
+                .filter(|session| Some(&session.session_id) != current.as_ref())
+                .collect(),
+            Err(error) => {
+                if !at_startup {
+                    output::render_error(&format!("Cannot list agent sessions: {error}"));
+                }
+                return;
+            }
+        };
+        if others.is_empty() {
+            if !at_startup {
+                println!(
+                    "  {}",
+                    console::style("The agent has no other sessions.").dim()
+                );
+            }
+            return;
+        }
+
+        let stay_label = if at_startup {
+            "New session"
+        } else {
+            "Stay in this session"
+        };
+        let Some(chosen) = prompt_agent_session(stay_label, &others) else {
+            return;
+        };
+
+        match self
+            .services
+            .switch_provider_session(&self.session_id, &chosen)
+            .await
+        {
+            Ok(marker) => {
+                self.push_message(marker);
+                self.sync_agent_session_id().await;
+            }
+            Err(error) => output::render_error(&error.to_string()),
+        }
     }
 
     async fn handle_new(&mut self) -> Result<()> {
@@ -2147,6 +2212,51 @@ impl CliSession {
     fn push_message(&mut self, message: Message) {
         self.messages.push(message);
     }
+}
+
+fn prompt_agent_session(
+    stay_label: &str,
+    sessions: &[goose::acp::AcpSessionSummary],
+) -> Option<String> {
+    let mut select = cliclack::select("Join an agent session")
+        .item(None, stay_label, "")
+        .filter_mode();
+    for session in sessions {
+        select = select.item(
+            Some(session.session_id.clone()),
+            agent_session_label(session),
+            agent_session_hint(session),
+        );
+    }
+    select.interact().ok().flatten()
+}
+
+fn agent_session_label(session: &goose::acp::AcpSessionSummary) -> String {
+    let label = session
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&session.session_id);
+    output::sanitize_prompt_line(label)
+}
+
+fn agent_session_hint(session: &goose::acp::AcpSessionSummary) -> String {
+    let updated = session
+        .updated_at
+        .as_deref()
+        .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+        .map(|timestamp| {
+            timestamp
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
+    let cwd = session.cwd.display().to_string();
+    let hint = match updated {
+        Some(updated) => format!("{updated} · {cwd}"),
+        None => cwd,
+    };
+    output::sanitize_prompt_line(&hint)
 }
 
 /// The provider `session_id` would get with `provider_name`, without switching

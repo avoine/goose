@@ -17,7 +17,8 @@ pub mod transport;
 pub use common::{map_permission_response, PermissionDecision};
 pub use goose_acp_types::{custom_notifications, custom_requests};
 pub use provider::{
-    extension_configs_to_mcp_servers, AcpProvider, AcpProviderConfig, ACP_CURRENT_MODEL,
+    extension_configs_to_mcp_servers, list_agent_sessions, AcpProvider, AcpProviderConfig,
+    ACP_CURRENT_MODEL,
 };
 
 /// User-visible activity from an ACP session, translated from `session/update`
@@ -74,6 +75,16 @@ pub struct AcpCommand {
     pub name: String,
     pub description: String,
     pub input_hint: Option<String>,
+}
+
+/// A session the ACP agent reports in `session/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpSessionSummary {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub cwd: std::path::PathBuf,
+    /// ISO 8601 timestamp of the session's last activity.
+    pub updated_at: Option<String>,
 }
 
 static AVAILABLE_COMMANDS: LazyLock<RwLock<HashMap<String, Vec<AcpCommand>>>> =

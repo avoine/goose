@@ -28,6 +28,7 @@ pub enum InputResult {
     Model(ModelCommandOptions),
     Clear,
     New,
+    Sessions,
     Rename(String),
     Compact,
     ToggleFullToolOutput,
@@ -329,6 +330,7 @@ fn handle_slash_command_with_agent_commands(
     const CMD_MODEL_WITH_SPACE: &str = "/model ";
     const CMD_CLEAR: &str = "/clear";
     const CMD_NEW: &str = "/new";
+    const CMD_SESSIONS: &str = "/sessions";
     const CMD_RENAME: &str = "/rename";
     const CMD_COMPACT: &str = "/compact";
     const CMD_SUMMARIZE_DEPRECATED: &str = "/summarize";
@@ -422,6 +424,7 @@ fn handle_slash_command_with_agent_commands(
         }
         s if s == CMD_CLEAR => Some(InputResult::Clear),
         s if s == CMD_NEW => Some(InputResult::New),
+        s if s == CMD_SESSIONS => Some(InputResult::Sessions),
         s if s == CMD_RENAME || s.starts_with(&format!("{CMD_RENAME} ")) => {
             let name = s.get(CMD_RENAME.len()..).unwrap_or("").trim();
             if name.is_empty() {
@@ -564,6 +567,7 @@ fn help_text_with_agent_commands(agent_commands: &[goose::acp::AcpCommand]) -> S
 /? or /help - Display this help message
 /clear - Clears the current chat history
 /new - Start a fresh session in this process, keeping the current provider, model and extensions
+/sessions - Join another of the ACP agent's sessions
 /rename <name> - Rename the current session
 {agent_command_help}
 Navigation:
@@ -746,6 +750,14 @@ mod tests {
         assert!(matches!(
             handle_slash_command("/new"),
             Some(InputResult::New)
+        ));
+    }
+
+    #[test]
+    fn test_handle_slash_command_sessions() {
+        assert!(matches!(
+            handle_slash_command("/sessions"),
+            Some(InputResult::Sessions)
         ));
     }
 

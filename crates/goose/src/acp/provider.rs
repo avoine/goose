@@ -1,13 +1,14 @@
 use agent_client_protocol::schema::v1::{
     Annotations as AcpAnnotations, AvailableCommand, AvailableCommandInput, ClientCapabilities,
     CloseSessionRequest, ContentBlock, ContentChunk, EnvVariable, HttpHeader, ImageContent,
-    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, McpCapabilities,
-    McpServer, McpServerHttp, McpServerStdio, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    Role as AcpRole, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionModeState,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    SetSessionModeResponse, StopReason, TextContent, ToolCallContent, ToolCallStatus, ToolKind,
+    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest, LoadSessionRequest,
+    McpCapabilities, McpServer, McpServerHttp, McpServerStdio, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, Role as AcpRole, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionId, SessionInfo, SessionModeState, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionModeResponse,
+    StopReason, TextContent, ToolCallContent, ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo};
@@ -24,7 +25,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
 };
 use std::thread::JoinHandle;
 use tokio::io::AsyncReadExt;
@@ -35,7 +36,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt 
 use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_token_cost};
 use crate::acp::{
     map_permission_response, AcpCommand, AcpLiveNotification, AcpSessionActivity,
-    PermissionDecision,
+    AcpSessionSummary, PermissionDecision,
 };
 use crate::config::{Config, ExtensionConfig, GooseMode};
 use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY};
@@ -89,6 +90,9 @@ enum ClientRequest {
     CloseSession {
         session_id: SessionId,
     },
+    ListSessions {
+        response_tx: oneshot::Sender<Result<Vec<SessionInfo>>>,
+    },
     SetMode {
         session_id: SessionId,
         mode_id: String,
@@ -105,6 +109,66 @@ enum ClientRequest {
         content: Vec<ContentBlock>,
         response_tx: mpsc::Sender<AcpUpdate>,
     },
+}
+
+/// The request channel of the connection serving each ACP session, so a host
+/// holding only a session id can reach its agent. Weak, so a dropped provider
+/// still shuts its connection down.
+static SESSION_CONNECTIONS: LazyLock<Mutex<HashMap<String, mpsc::WeakSender<ClientRequest>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn register_session_connection(session_id: &SessionId, tx: &mpsc::Sender<ClientRequest>) {
+    if let Ok(mut connections) = SESSION_CONNECTIONS.lock() {
+        connections.retain(|_, connection| connection.strong_count() > 0);
+        connections.insert(session_id.0.to_string(), tx.downgrade());
+    }
+}
+
+/// The sessions the ACP agent behind `provider_session_id` reports in
+/// `session/list`, most recently active first.
+pub async fn list_agent_sessions(provider_session_id: &str) -> Result<Vec<AcpSessionSummary>> {
+    let tx = SESSION_CONNECTIONS
+        .lock()
+        .ok()
+        .and_then(|connections| connections.get(provider_session_id)?.upgrade())
+        .ok_or_else(|| anyhow::anyhow!("No ACP connection serves this session"))?;
+    let (response_tx, response_rx) = oneshot::channel();
+    tx.send(ClientRequest::ListSessions { response_tx })
+        .await
+        .context("ACP client is unavailable")?;
+    let mut sessions: Vec<AcpSessionSummary> = response_rx
+        .await
+        .context("ACP session listing cancelled")??
+        .into_iter()
+        .map(|info| AcpSessionSummary {
+            session_id: info.session_id.0.to_string(),
+            title: info.title,
+            cwd: info.cwd,
+            updated_at: info.updated_at,
+        })
+        .collect();
+    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(sessions)
+}
+
+/// Bounds `session/list` paging against an agent whose cursor never ends.
+const MAX_SESSION_LIST_PAGES: usize = 20;
+
+async fn list_all_sessions(cx: &ConnectionTo<Agent>) -> Result<Vec<SessionInfo>> {
+    let mut sessions = Vec::new();
+    let mut cursor = None;
+    for _ in 0..MAX_SESSION_LIST_PAGES {
+        let response = cx
+            .send_request(ListSessionsRequest::new().cursor(cursor))
+            .block_task()
+            .await?;
+        sessions.extend(response.sessions);
+        cursor = response.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(sessions)
 }
 
 // tokio I/O handles can't move between runtimes, so the child process must be
@@ -439,6 +503,9 @@ impl AcpProvider {
             id: response.session_id.clone(),
             response,
         };
+        if let Some(tx) = client_loop_guard.tx.as_ref() {
+            register_session_connection(&session.id, tx);
+        }
 
         Ok(Self {
             name,
@@ -715,6 +782,9 @@ impl Provider for AcpProvider {
                     _ => None,
                 })
         });
+        if let Some(tx) = self.tx.as_ref() {
+            register_session_connection(&loaded.id, tx);
+        }
         *self.session.lock().unwrap() = loaded;
         *self.applied_model.lock().unwrap() = applied_model;
         self.handoff_context_sent.store(true, Ordering::Release);
@@ -1586,6 +1656,11 @@ async fn handle_requests(
         .close
         .is_some();
     let supports_load = init_response.agent_capabilities.load_session;
+    let supports_list = init_response
+        .agent_capabilities
+        .session_capabilities
+        .list
+        .is_some();
     let mcp_capabilities = init_response.agent_capabilities.mcp_capabilities.clone();
     if let Some(tx) = init_tx.take() {
         log_undelivered(tx.send(Ok(init_response)), AGENT_METHOD_NAMES.initialize);
@@ -1686,6 +1761,14 @@ async fn handle_requests(
                     }
                 }
                 session_ids.retain(|id| id != &session_id);
+            }
+            ClientRequest::ListSessions { response_tx } => {
+                let result = if supports_list {
+                    list_all_sessions(&cx).await
+                } else {
+                    Err(anyhow::anyhow!("ACP agent does not support session/list"))
+                };
+                log_undelivered(response_tx.send(result), AGENT_METHOD_NAMES.session_list);
             }
             ClientRequest::SetMode {
                 session_id,
@@ -2575,6 +2658,39 @@ mod tests {
                 input_hint: Some("un titre, puis qui inviter".to_string()),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn lists_agent_sessions_through_the_serving_connection() {
+        let (tx, mut rx) = mpsc::channel(1);
+        register_session_connection(&SessionId::new("listing-session"), &tx);
+        let server = tokio::spawn(async move {
+            let Some(ClientRequest::ListSessions { response_tx }) = rx.recv().await else {
+                panic!("expected a session/list request");
+            };
+            let _ = response_tx.send(Ok(vec![
+                SessionInfo::new("older", PathBuf::from("/srv"))
+                    .updated_at("2026-12-17T10:00:00Z".to_string()),
+                SessionInfo::new("newer", PathBuf::from("/srv"))
+                    .title("Courses".to_string())
+                    .updated_at("2026-12-18T09:00:00Z".to_string()),
+            ]));
+        });
+
+        let sessions = list_agent_sessions("listing-session").await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["newer", "older"]
+        );
+        assert_eq!(sessions[0].title.as_deref(), Some("Courses"));
+
+        drop(tx);
+        assert!(list_agent_sessions("listing-session").await.is_err());
     }
 
     #[test]

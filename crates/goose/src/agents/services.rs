@@ -35,7 +35,9 @@ use crate::agents::AgentEvent;
 use crate::config::permission::PermissionManager;
 use crate::config::{extensions::name_to_key, get_extension_by_name};
 use crate::config::{Config, GooseMode};
-use crate::conversation::message::{ActionRequiredData, Message, MessageContent};
+use crate::conversation::message::{
+    ActionRequiredData, InferenceMetadata, Message, MessageContent,
+};
 use crate::permission::permission_inspector::PermissionInspector;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{PermissionRouting, Provider};
@@ -810,6 +812,39 @@ impl StateMachineServices {
             .resume(&saved_session_id)
             .await
             .map_err(|error| anyhow::anyhow!("Could not resume provider session: {error}"))
+    }
+
+    /// Attach the session's provider to another of its agent's sessions, and
+    /// record that choice in the conversation so later turns resume it instead
+    /// of the session saved by an earlier reply. Returns the recorded message,
+    /// which is visible to neither the user nor the agent.
+    pub async fn switch_provider_session(
+        &self,
+        session_id: &str,
+        provider_session_id: &str,
+    ) -> Result<Message> {
+        let provider = self.provider(session_id).await?;
+        provider
+            .resume(provider_session_id)
+            .await
+            .map_err(|error| anyhow::anyhow!("Could not join provider session: {error}"))?;
+        let model = self
+            .effective_model_config_for_session(session_id)
+            .await?
+            .model_name;
+        let marker = Message::assistant()
+            .with_text(format!("Joined provider session {provider_session_id}"))
+            .with_visibility(false, false)
+            .with_inference(InferenceMetadata {
+                provider: provider.get_name().to_string(),
+                requested_model: model,
+                resolved_model: None,
+                provider_session_id: Some(provider_session_id.to_string()),
+            });
+        self.session_manager
+            .add_message(session_id, &marker)
+            .await?;
+        Ok(marker)
     }
 
     pub async fn model_config_for_session(
