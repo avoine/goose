@@ -116,6 +116,14 @@ cudaforge = { git = "https://github.com/jbg/cudaforge", rev = "e7c1967340e40673d
 # full debug info and stay fully debuggable; release builds are unaffected.
 [profile.dev.package."*"]
 debug = false
+# Mildly optimised, like robotd's and majordome's dependencies: the three
+# share one sccache, and a dependency is reused only when its flags match.
+opt-level = 1
+
+# Same as robotd's and majordome's, for the same reason (cargo passes it to
+# the dependencies too).  First-party crates keep full debug info.
+[profile.dev]
+split-debuginfo = "unpacked"
 
 [profile.lean]
 inherits = "release"

@@ -100,13 +100,35 @@
             just # used in dev/test
             nodejs_24 # 'just' run-ui
             ripgrep
-            rustfmt
+            mold
+            sccache
             libxcb
             dbus
             yarn # 'just' install-deps
           ]);
           
           shellHook = ''
+            # The compiler cache robotd and majordome use too, with the same
+            # RUSTFLAGS and dependency profile.  goose keeps its own toolchain
+            # (rust-toolchain.toml): the nixpkgs rustc the other two share is
+            # built against LLVM 22 and fails candle-core's AVX-512 intrinsics
+            # ("intrinsic signature mismatch for llvm.x86.avx512.vpdpbusd"),
+            # so goose's entries are its own until the three share a rustc
+            # that builds it.
+            # bindgen (llama / whisper -sys crates) loads libclang; the
+            # package build sets this, the dev shell never did.
+            export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
+            # …and gets none of the compiler wrapper's include paths, so
+            # without this it dies on 'stdio.h' file not found.
+            export BINDGEN_EXTRA_CLANG_ARGS="$(cat ${pkgs.stdenv.cc}/nix-support/libc-cflags) -isystem ${pkgs.llvmPackages.libclang.lib}/lib/clang/${pkgs.lib.versions.major pkgs.llvmPackages.libclang.version}/include"
+            export RUSTC_WRAPPER=sccache
+            export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sccache}"
+            export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-20G}"
+            if [ "$(uname -m)" = "x86_64" ]; then
+              export RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=-fuse-ld=mold"
+            else
+              export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+            fi
             echo "goose development environment"
             echo "Rust version: $(rustc --version)"
             echo ""
