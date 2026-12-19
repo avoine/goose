@@ -8,14 +8,20 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     nixpkgs.url = "nixpkgs/nixos-unstable";
+    # The dev shell's Rust toolchain ONLY, pinned to the SAME nixos-26.11
+    # revision as robotd's and majordome's (rustc 1.99, built on LLVM 23):
+    # one rustc store path for the three projects, so their dev shells
+    # share one sccache.  Bump the three together.
+    nixpkgs-rust.url = "github:NixOS/nixpkgs/d33083e70a19ddc785e800fe616d5458c4651efb";
   };
 
-  outputs = { self, nixpkgs, flake-utils, rust-overlay }:
+  outputs = { self, nixpkgs, nixpkgs-rust, flake-utils, rust-overlay }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ rust-overlay.overlays.default ];
         pkgs = import nixpkgs { inherit system overlays; };
         rust = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+        rustPkgs = import nixpkgs-rust { inherit system; };
         
         # Read package metadata from Cargo.toml
         cargoToml = builtins.fromTOML (builtins.readFile ./crates/goose-cli/Cargo.toml);
@@ -91,10 +97,12 @@
         };
 
         devShells.default = pkgs.mkShell {
-          packages = buildInputs ++ (with pkgs; [
+          packages = (with rustPkgs; [ rustc cargo clippy rustfmt rust-analyzer ])
+            ++ [ pkgs.pkg-config pkgs.openssl ]
+            ++ pkgs.lib.optionals pkgs.stdenv.isDarwin darwinInputs
+            ++ (with pkgs; [
             cargo-watch
             cargo-edit
-            clippy
             gemini-cli # potentially useful during dev/testing
             go_1_25 # 'just' run-ui
             just # used in dev/test
@@ -109,13 +117,8 @@
           
           shellHook = ''
             # The compiler cache robotd and majordome use too, with the same
-            # RUSTFLAGS and dependency profile.  goose keeps its own toolchain
-            # (rust-toolchain.toml): the nixpkgs rustc 1.98.1 the other two
-            # share is built against LLVM 21, older than the LLVM 22 its std
-            # expects, and fails candle-core's AVX-512 intrinsics ("intrinsic
-            # signature mismatch for llvm.x86.avx512.vpdpbusd"),
-            # so goose's entries are its own until the three share a rustc
-            # that builds it.
+            # toolchain (the `nixpkgs-rust` input), RUSTFLAGS and dependency
+            # profile.  (rust-toolchain.toml still drives `nix build`.)
             # bindgen (llama / whisper -sys crates) loads libclang; the
             # package build sets this, the dev shell never did.
             export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
