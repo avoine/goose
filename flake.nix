@@ -110,9 +110,10 @@
           shellHook = ''
             # The compiler cache robotd and majordome use too, with the same
             # RUSTFLAGS and dependency profile.  goose keeps its own toolchain
-            # (rust-toolchain.toml): the nixpkgs rustc the other two share is
-            # built against LLVM 22 and fails candle-core's AVX-512 intrinsics
-            # ("intrinsic signature mismatch for llvm.x86.avx512.vpdpbusd"),
+            # (rust-toolchain.toml): the nixpkgs rustc 1.98.1 the other two
+            # share is built against LLVM 21, older than the LLVM 22 its std
+            # expects, and fails candle-core's AVX-512 intrinsics ("intrinsic
+            # signature mismatch for llvm.x86.avx512.vpdpbusd"),
             # so goose's entries are its own until the three share a rustc
             # that builds it.
             # bindgen (llama / whisper -sys crates) loads libclang; the
