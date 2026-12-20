@@ -693,9 +693,6 @@ impl CliSession {
         if self.show_history && !history_replayed {
             self.render_message_history();
         }
-        if self.messages.is_empty() && prompt.is_none() && live_updates.is_some() {
-            self.select_agent_session(true).await;
-        }
         self.sync_agent_session_id().await;
 
         if let Some(prompt) = prompt {
@@ -838,7 +835,7 @@ impl CliSession {
             }
             InputResult::Sessions => {
                 history.save(editor);
-                self.select_agent_session(false).await;
+                self.select_agent_session().await;
             }
             InputResult::Rename(name) => {
                 history.save(editor);
@@ -1230,9 +1227,7 @@ impl CliSession {
     }
 
     /// Lets the user join another session of the ACP agent behind this one.
-    /// At startup (`at_startup`) it stays silent unless the agent has other
-    /// sessions, so it only asks when there is a choice to make.
-    async fn select_agent_session(&mut self, at_startup: bool) {
+    async fn select_agent_session(&mut self) {
         let current = match self.services.provider(&self.session_id).await {
             Ok(provider) => provider.provider_session_id(),
             Err(_) => None,
@@ -1249,28 +1244,19 @@ impl CliSession {
                 .filter(|session| Some(&session.session_id) != current.as_ref())
                 .collect(),
             Err(error) => {
-                if !at_startup {
-                    output::render_error(&format!("Cannot list agent sessions: {error}"));
-                }
+                output::render_error(&format!("Cannot list agent sessions: {error}"));
                 return;
             }
         };
         if others.is_empty() {
-            if !at_startup {
-                println!(
-                    "  {}",
-                    console::style("The agent has no other sessions.").dim()
-                );
-            }
+            println!(
+                "  {}",
+                console::style("The agent has no other sessions.").dim()
+            );
             return;
         }
 
-        let stay_label = if at_startup {
-            "New session"
-        } else {
-            "Stay in this session"
-        };
-        let Some(chosen) = prompt_agent_session(stay_label, &others) else {
+        let Some(chosen) = prompt_agent_session(&others) else {
             return;
         };
 
@@ -2214,12 +2200,9 @@ impl CliSession {
     }
 }
 
-fn prompt_agent_session(
-    stay_label: &str,
-    sessions: &[goose::acp::AcpSessionSummary],
-) -> Option<String> {
+fn prompt_agent_session(sessions: &[goose::acp::AcpSessionSummary]) -> Option<String> {
     let mut select = cliclack::select("Join an agent session")
-        .item(None, stay_label, "")
+        .item(None, "Stay in this session", "")
         .filter_mode();
     for session in sessions {
         select = select.item(
@@ -2231,13 +2214,19 @@ fn prompt_agent_session(
     select.interact().ok().flatten()
 }
 
+const AGENT_SESSION_LABEL_MAX_CHARS: usize = 80;
+
 fn agent_session_label(session: &goose::acp::AcpSessionSummary) -> String {
     let label = session
         .title
         .as_deref()
         .filter(|title| !title.trim().is_empty())
         .unwrap_or(&session.session_id);
-    output::sanitize_prompt_line(label)
+    let collapsed = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    safe_truncate(
+        &output::sanitize_prompt_line(&collapsed),
+        AGENT_SESSION_LABEL_MAX_CHARS,
+    )
 }
 
 fn agent_session_hint(session: &goose::acp::AcpSessionSummary) -> String {
@@ -3724,5 +3713,50 @@ mod tests {
             .unwrap()
             .current_session_provider
             .is_empty());
+    }
+
+    #[test]
+    fn agent_session_label_collapses_multiline_titles() {
+        let session = goose::acp::AcpSessionSummary {
+            session_id: "s1".to_string(),
+            title: Some(
+                "hello\n<turn-context>\n  <current-time>now</current-time>\n</turn-context>"
+                    .to_string(),
+            ),
+            cwd: std::path::PathBuf::from("/srv"),
+            updated_at: None,
+        };
+
+        assert_eq!(
+            agent_session_label(&session),
+            "hello <turn-context> <current-time>now</current-time> </turn-context>"
+        );
+    }
+
+    #[test]
+    fn agent_session_label_truncates_long_titles_to_one_line() {
+        let session = goose::acp::AcpSessionSummary {
+            session_id: "s1".to_string(),
+            title: Some("word ".repeat(40)),
+            cwd: std::path::PathBuf::from("/srv"),
+            updated_at: None,
+        };
+
+        let label = agent_session_label(&session);
+        assert!(!label.contains('\n'));
+        assert_eq!(label.chars().count(), AGENT_SESSION_LABEL_MAX_CHARS);
+        assert!(label.ends_with("..."));
+    }
+
+    #[test]
+    fn agent_session_label_falls_back_to_session_id() {
+        let session = goose::acp::AcpSessionSummary {
+            session_id: "session-42".to_string(),
+            title: Some("  \n ".to_string()),
+            cwd: std::path::PathBuf::from("/srv"),
+            updated_at: None,
+        };
+
+        assert_eq!(agent_session_label(&session), "session-42");
     }
 }
