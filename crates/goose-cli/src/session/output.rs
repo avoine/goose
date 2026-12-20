@@ -23,19 +23,28 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Display;
 use std::io::{Error, IsTerminal, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 use super::streaming_buffer::MarkdownBuffer;
 
 pub const DEFAULT_MIN_PRIORITY: f32 = 0.0;
+const TOOL_OUTPUT_MAX_LINES: usize = 20;
+
+fn min_priority() -> f32 {
+    Config::global()
+        .get_param::<f32>("GOOSE_CLI_MIN_PRIORITY")
+        .ok()
+        .unwrap_or(DEFAULT_MIN_PRIORITY)
+}
 pub const DEFAULT_CLI_LIGHT_THEME: &str = "GitHub";
 pub const DEFAULT_CLI_DARK_THEME: &str = "zenburn";
 const OUTPUT_TOKEN_LIMIT_WARNING: &str =
     "Warning: Response reached the model's output-token limit and may be incomplete.";
 const EMPTY_OUTPUT_TOKEN_LIMIT_WARNING: &str =
     "Warning: Response reached the model's output-token limit before returning content.";
-const REASONING_OUTPUT_TOKEN_LIMIT_WARNING: &str =
-    "Warning: Reasoning used the model's output-token budget before producing an answer. Resend your message or run /compact to continue.";
+const REASONING_OUTPUT_TOKEN_LIMIT_WARNING: &str = "Warning: Reasoning used the model's output-token budget before producing an answer. Resend your message or run /compact to continue.";
 
 fn accent<T: Display>(value: T) -> StyledObject<T> {
     style(value).cyan()
@@ -93,27 +102,33 @@ impl Theme {
     }
 }
 
-thread_local! {
-    static CURRENT_THEME: RefCell<Theme> = RefCell::new(
-        std::env::var("GOOSE_CLI_THEME").ok()
-            .map(|val| Theme::from_config_str(&val))
-            .unwrap_or_else(||
-                Config::global().get_param::<String>("GOOSE_CLI_THEME").ok()
-                    .map(|val| Theme::from_config_str(&val))
-                    .unwrap_or(Theme::Ansi)
-            )
-    );
-    static SHOW_FULL_TOOL_OUTPUT: RefCell<bool> = RefCell::new(
-        Config::global().get_param::<bool>("GOOSE_SHOW_FULL_OUTPUT").unwrap_or(false)
-    );
-}
+static CURRENT_THEME: LazyLock<RwLock<Theme>> = LazyLock::new(|| {
+    let theme = std::env::var("GOOSE_CLI_THEME")
+        .ok()
+        .map(|val| Theme::from_config_str(&val))
+        .unwrap_or_else(|| {
+            Config::global()
+                .get_param::<String>("GOOSE_CLI_THEME")
+                .ok()
+                .map(|val| Theme::from_config_str(&val))
+                .unwrap_or(Theme::Ansi)
+        });
+    RwLock::new(theme)
+});
+static SHOW_FULL_TOOL_OUTPUT: LazyLock<AtomicBool> = LazyLock::new(|| {
+    AtomicBool::new(
+        Config::global()
+            .get_param::<bool>("GOOSE_SHOW_FULL_OUTPUT")
+            .unwrap_or(false),
+    )
+});
 
 pub fn set_theme(theme: Theme) {
     let config = Config::global();
     config
         .set_param("GOOSE_CLI_THEME", theme.as_config_string())
         .expect("Failed to set theme");
-    CURRENT_THEME.with(|t| *t.borrow_mut() = theme);
+    *CURRENT_THEME.write().expect("theme lock poisoned") = theme;
 
     let config = Config::global();
     let theme_str = match theme {
@@ -149,19 +164,17 @@ fn bell_enabled() -> bool {
 }
 
 pub fn get_theme() -> Theme {
-    CURRENT_THEME.with(|t| *t.borrow())
+    *CURRENT_THEME.read().expect("theme lock poisoned")
 }
 
 pub fn toggle_full_tool_output() -> bool {
-    SHOW_FULL_TOOL_OUTPUT.with(|s| {
-        let mut val = s.borrow_mut();
-        *val = !*val;
-        *val
-    })
+    let next = !SHOW_FULL_TOOL_OUTPUT.load(Ordering::Relaxed);
+    SHOW_FULL_TOOL_OUTPUT.store(next, Ordering::Relaxed);
+    next
 }
 
 pub fn get_show_full_tool_output() -> bool {
-    SHOW_FULL_TOOL_OUTPUT.with(|s| *s.borrow())
+    SHOW_FULL_TOOL_OUTPUT.load(Ordering::Relaxed)
 }
 
 // Simple wrapper around spinner to manage its state
@@ -633,8 +646,6 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
 }
 
 fn render_tool_response(resp: &ToolResponse, debug: bool) {
-    let config = Config::global();
-
     match &resp.tool_result {
         Ok(result) => {
             for content in &result.content {
@@ -652,16 +663,11 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
                     }
                 }
 
-                let min_priority = config
-                    .get_param::<f32>("GOOSE_CLI_MIN_PRIORITY")
-                    .ok()
-                    .unwrap_or(DEFAULT_MIN_PRIORITY);
-
                 let priority = annotations.and_then(|a| a.priority);
                 // Tools without a priority annotation default to 0.0 (the same
                 // as DEFAULT_MIN_PRIORITY), so they are shown at the default
                 // threshold and only hidden when the user raises it.
-                if priority.unwrap_or(0.0) < min_priority {
+                if priority.unwrap_or(0.0) < min_priority() {
                     continue;
                 }
 
@@ -766,7 +772,7 @@ fn print_tool_output(text: &str) {
     let max_lines = if get_show_full_tool_output() {
         usize::MAX
     } else {
-        20
+        TOOL_OUTPUT_MAX_LINES
     };
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= max_lines {
@@ -1264,13 +1270,21 @@ pub(super) fn render_markdown_to_string(content: &str, theme: Theme) -> String {
     }
 }
 
+fn live_truncate(text: &str) -> String {
+    if get_show_full_tool_output() {
+        text.to_string()
+    } else {
+        safe_truncate(text, 120)
+    }
+}
+
 fn format_value(value: &Value) -> String {
     match value {
-        Value::String(s) => style(safe_truncate(s, 120)).green().to_string(),
+        Value::String(s) => style(live_truncate(s)).green().to_string(),
         Value::Number(n) => style(n.to_string()).yellow().to_string(),
         Value::Bool(b) => style(b.to_string()).yellow().to_string(),
         Value::Null => style("null").dim().to_string(),
-        other => style(other.to_string()).green().to_string(),
+        other => style(live_truncate(&other.to_string())).green().to_string(),
     }
 }
 
@@ -1308,7 +1322,7 @@ fn append_params(out: &mut String, value: Option<&Value>, depth: usize) {
                     "{}{}: {}\n",
                     indent,
                     style(key).dim(),
-                    style(safe_truncate(&joined, 120)).green()
+                    style(live_truncate(&joined)).green()
                 ));
             }
             Value::Array(items) => {
@@ -1332,6 +1346,19 @@ fn append_params(out: &mut String, value: Option<&Value>, depth: usize) {
             }
         }
     }
+}
+
+pub(super) fn render_live_thinking(text: &str) -> Option<String> {
+    if !should_show_thinking() || text.is_empty() {
+        return None;
+    }
+    let text = sanitize_terminal_output(text);
+    let rendered = render_markdown_to_string(&text, get_theme());
+    Some(format!(
+        "\n{}\n{}\n",
+        style("Thinking:").dim().italic(),
+        rendered
+    ))
 }
 
 /// Strips terminal control sequences from every key and string in a value
@@ -1375,6 +1402,10 @@ pub(super) fn render_live_tool_result(
     output: Option<&str>,
     is_error: bool,
 ) -> String {
+    // ACP tool results carry no priority annotation, so they are 0.0.
+    if DEFAULT_MIN_PRIORITY < min_priority() {
+        return String::new();
+    }
     let Some(text) = output.filter(|text| !text.is_empty()) else {
         return match (is_error, title) {
             (true, Some(title)) => format!(
@@ -1386,8 +1417,14 @@ pub(super) fn render_live_tool_result(
             _ => String::new(),
         };
     };
+    let lines: Vec<&str> = text.lines().collect();
+    let max_lines = if get_show_full_tool_output() {
+        usize::MAX
+    } else {
+        TOOL_OUTPUT_MAX_LINES
+    };
     let mut out = String::new();
-    for line in text.lines() {
+    let push_line = |line: &str, out: &mut String| {
         let line = sanitize_terminal_line(line);
         let rendered = if is_error {
             style(line).red().dim()
@@ -1395,6 +1432,29 @@ pub(super) fn render_live_tool_result(
             style(line).dim()
         };
         out.push_str(&format!("    {}\n", rendered));
+    };
+    if lines.len() <= max_lines {
+        for line in &lines {
+            push_line(line, &mut out);
+        }
+    } else {
+        let head = max_lines / 2;
+        let tail = max_lines - head;
+        for line in &lines[..head] {
+            push_line(line, &mut out);
+        }
+        out.push_str(&format!(
+            "    {}\n",
+            style(format!(
+                "... ({} lines hidden, /toggle to show all)",
+                lines.len() - head - tail
+            ))
+            .dim()
+            .italic()
+        ));
+        for line in &lines[lines.len() - tail..] {
+            push_line(line, &mut out);
+        }
     }
     out
 }
@@ -1963,6 +2023,49 @@ mod tests {
     use serde_json::json;
     use std::env;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn live_tool_result_honors_min_priority() {
+        let _guard = env_lock::lock_env([("GOOSE_CLI_MIN_PRIORITY", Some("0.8"))]);
+        assert_eq!(
+            render_live_tool_result(Some("get_weather"), Some("Météo"), false),
+            ""
+        );
+        assert_eq!(render_live_tool_result(Some("get_weather"), None, true), "");
+
+        drop(_guard);
+        let _guard = env_lock::lock_env([("GOOSE_CLI_MIN_PRIORITY", Some("0.0"))]);
+        let rendered = render_live_tool_result(Some("get_weather"), Some("Météo"), false);
+        assert!(rendered.contains("Météo"));
+        let failed = render_live_tool_result(Some("get_weather"), None, true);
+        assert!(failed.contains("get_weather"));
+    }
+
+    #[test]
+    fn live_tool_result_truncates_like_print_tool_output() {
+        let _guard = env_lock::lock_env([("GOOSE_CLI_MIN_PRIORITY", Some("0.0"))]);
+        let initial = get_show_full_tool_output();
+        if initial {
+            toggle_full_tool_output();
+        }
+        let text: String = (1..=25).map(|i| format!("line {i}\n")).collect();
+        let rendered = render_live_tool_result(None, Some(&text), false);
+        assert!(rendered.contains("line 1"), "{rendered:?}");
+        assert!(rendered.contains("line 25"), "{rendered:?}");
+        assert!(
+            rendered.contains("5 lines hidden, /toggle to show all"),
+            "{rendered:?}"
+        );
+        assert!(!rendered.contains("line 13"), "{rendered:?}");
+
+        toggle_full_tool_output();
+        let rendered = render_live_tool_result(None, Some(&text), false);
+        assert!(rendered.contains("line 13"), "{rendered:?}");
+        assert!(!rendered.contains("lines hidden"), "{rendered:?}");
+        if initial {
+            toggle_full_tool_output();
+        }
+    }
 
     #[test]
     fn live_tool_call_strips_remote_escape_sequences() {

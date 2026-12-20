@@ -110,14 +110,11 @@ impl LiveOutput for LivePrinter {
     }
 }
 
-fn strip_remote_prompt_prefix(text: &str) -> &str {
-    text.strip_prefix("Terminal : ").unwrap_or(text)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingKind {
     User,
     Agent,
+    Thinking,
 }
 
 struct LiveRenderer<P> {
@@ -186,7 +183,11 @@ impl<P: LiveOutput> LiveRenderer<P> {
                     self.push_text(PendingKind::Agent, &text);
                 }
             }
-            AcpSessionActivity::AgentThought(_) => {}
+            AcpSessionActivity::AgentThought(text) => {
+                if !prompt_in_flight {
+                    self.push_text(PendingKind::Thinking, &text);
+                }
+            }
             AcpSessionActivity::ToolCall { id, title, input } => {
                 if prompt_in_flight {
                     return;
@@ -236,7 +237,7 @@ impl<P: LiveOutput> LiveRenderer<P> {
                 if self.separate_next_prompt {
                     self.print("\n");
                 }
-                let text = output::sanitize_terminal_line(strip_remote_prompt_prefix(&text));
+                let text = output::sanitize_terminal_line(&text);
                 let quoted = text
                     .trim_end()
                     .lines()
@@ -251,6 +252,12 @@ impl<P: LiveOutput> LiveRenderer<P> {
                 let rendered = output::render_markdown_to_string(&text, output::get_theme());
                 self.print(&rendered);
                 self.separate_next_prompt = true;
+            }
+            PendingKind::Thinking => {
+                if let Some(rendered) = output::render_live_thinking(&text) {
+                    self.print(&rendered);
+                    self.separate_next_prompt = true;
+                }
             }
         }
     }
@@ -305,7 +312,7 @@ mod tests {
     #[test]
     fn agent_chunks_are_rendered_as_one_block() {
         let printed = render(vec![
-            update(AcpSessionActivity::UserMessage("Terminal : hi".to_string())),
+            update(AcpSessionActivity::UserMessage("hi".to_string())),
             update(AcpSessionActivity::AgentMessage("Hello".to_string())),
             update(AcpSessionActivity::AgentMessage(" world".to_string())),
             update(AcpSessionActivity::AgentMessage("!".to_string())),
