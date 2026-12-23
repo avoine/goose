@@ -253,10 +253,9 @@ pub fn get_input(
         rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
     );
 
-    let slash_commands_cache = completion_cache.clone();
     editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::Char('c'), rustyline::Modifiers::CTRL),
-        rustyline::EventHandler::Conditional(Box::new(CtrlCHandler::new(completion_cache))),
+        rustyline::EventHandler::Conditional(Box::new(CtrlCHandler::new(completion_cache.clone()))),
     );
 
     #[cfg(unix)]
@@ -281,6 +280,13 @@ pub fn get_input(
         editor.add_history_entry(input.as_str())?;
     }
 
+    Ok(parse_input(&input, &completion_cache))
+}
+
+pub fn parse_input(
+    input: &str,
+    completion_cache: &Arc<std::sync::RwLock<CompletionCache>>,
+) -> InputResult {
     // Handle non-slash commands first
     if !input.starts_with('/') {
         let trimmed = input.trim();
@@ -288,23 +294,74 @@ pub fn get_input(
             || trimmed.eq_ignore_ascii_case("exit")
             || trimmed.eq_ignore_ascii_case("quit")
         {
-            return Ok(if trimmed.is_empty() {
+            return if trimmed.is_empty() {
                 InputResult::Retry
             } else {
                 InputResult::Exit
-            });
+            };
         }
-        return Ok(InputResult::Message(trimmed.to_string()));
+        return InputResult::Message(trimmed.to_string());
     }
 
     // Handle slash commands
-    let agent_commands = slash_commands_cache
+    let agent_commands = completion_cache
         .read()
         .map(|cache| cache.agent_commands())
         .unwrap_or_default();
-    match handle_slash_command_with_agent_commands(&input, &agent_commands) {
-        Some(result) => Ok(result),
-        None => Ok(InputResult::Message(input.trim().to_string())),
+    match handle_slash_command_with_agent_commands(input, &agent_commands) {
+        Some(result) => result,
+        None => InputResult::Message(input.trim().to_string()),
+    }
+}
+
+/// Reads a complete line typed into the terminal while goose was busy.
+///
+/// In cooked mode the terminal only makes a line available once Enter is
+/// pressed, so polling stdin keeps partial input for the next rustyline prompt.
+pub fn take_pending_line() -> Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, IsTerminal};
+
+        if !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+
+        let mut fd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+        if ready == 0 {
+            return Ok(None);
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
+        if fd.revents & libc::POLLIN == 0 {
+            return Ok(None);
+        }
+
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        Ok(Some(line))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(None)
     }
 }
 
@@ -807,6 +864,22 @@ mod tests {
     #[test]
     fn telephone_is_forwarded_to_the_acp_agent() {
         assert!(handle_slash_command("/telephone Faire les courses @patrick:maison").is_none());
+    }
+
+    #[test]
+    fn parse_input_handles_queued_prompts() {
+        let cache = Arc::new(std::sync::RwLock::new(CompletionCache::new()));
+
+        assert!(matches!(
+            parse_input("  hello  ", &cache),
+            InputResult::Message(message) if message == "hello"
+        ));
+        assert!(matches!(parse_input("   ", &cache), InputResult::Retry));
+        assert!(matches!(parse_input("/exit", &cache), InputResult::Exit));
+        assert!(matches!(
+            parse_input("/rename new name", &cache),
+            InputResult::Rename(name) if name == "new name"
+        ));
     }
 
     #[test]

@@ -736,9 +736,18 @@ impl CliSession {
                 .collect();
 
             self.sync_agent_session_id().await;
-            output::run_status_hook("waiting");
-            program_status::report_idle();
-            let input = input::get_input(&mut editor, Some(&conversation_strings))?;
+            let input = if let Some(line) = input::take_pending_line()? {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                editor.add_history_entry(line.trim())?;
+                output::run_status_hook("waiting");
+                input::parse_input(&line, &self.completion_cache)
+            } else {
+                output::run_status_hook("waiting");
+                program_status::report_idle();
+                input::get_input(&mut editor, Some(&conversation_strings))?
+            };
             if matches!(input, InputResult::Exit) {
                 break;
             }
