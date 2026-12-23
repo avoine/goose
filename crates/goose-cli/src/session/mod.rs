@@ -1074,8 +1074,9 @@ impl CliSession {
                 ) {
                     model
                 } else {
-                    let inventory =
-                        ProviderInventoryService::new(SessionManager::instance().storage().clone());
+                    let inventory = ProviderInventoryService::new(
+                        self.services.session_manager.storage().clone(),
+                    );
                     let models = inventory
                         .find_entry_for_provider(target_provider_name)
                         .await
@@ -1965,8 +1966,8 @@ impl CliSession {
 
         let provider_ids: Vec<String> = all_providers.iter().map(|(m, _)| m.name.clone()).collect();
         let inventory_models: HashMap<String, Vec<String>> = {
-            let storage = SessionManager::instance().storage().clone();
-            let inventory = ProviderInventoryService::new(storage);
+            let inventory =
+                ProviderInventoryService::new(services.session_manager.storage().clone());
             inventory
                 .entries(&provider_ids)
                 .await

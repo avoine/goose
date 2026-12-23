@@ -376,11 +376,11 @@ pub struct RunBehavior {
     )]
     pub interactive: bool,
 
-    /// Run without storing a session file
+    /// Run without storing a session on disk
     #[arg(
         long = "no-session",
-        help = "Run without storing a session file",
-        long_help = "Execute commands without creating or using a session file. Useful for automated runs.",
+        help = "Run without storing a session on disk",
+        long_help = "Execute commands with the session kept in memory and discarded when the run completes. Useful for automated runs.",
         conflicts_with_all = ["resume", "name", "path"]
     )]
     pub no_session: bool,

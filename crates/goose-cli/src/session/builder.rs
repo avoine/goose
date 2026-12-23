@@ -605,16 +605,25 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
     }
 }
 
+fn services_for_session(session_config: &SessionBuilderConfig) -> Arc<StateMachineServices> {
+    if session_config.no_session {
+        StateMachineServices::with_config(StateMachineServicesConfig {
+            session_manager: Arc::new(SessionManager::in_memory()),
+            ..StateMachineServicesConfig::cli()
+        })
+    } else if session_config.resume {
+        StateMachineServices::for_cli_resume()
+    } else {
+        StateMachineServices::with_config(StateMachineServicesConfig::cli())
+    }
+}
+
 pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::Result<CliSession> {
     #[cfg(feature = "telemetry")]
     goose::posthog::set_session_context("cli", session_config.resume);
 
     let config = Config::global();
-    let services = if session_config.resume {
-        StateMachineServices::for_cli_resume()
-    } else {
-        StateMachineServices::with_config(StateMachineServicesConfig::cli())
-    };
+    let services = services_for_session(&session_config);
 
     let session_manager = services.session_manager.clone();
 
@@ -1104,6 +1113,16 @@ mod tests {
         assert!(config.scheduled_job_id.is_none());
         assert!(config.interactive);
         assert!(!config.quiet);
+    }
+
+    #[test]
+    fn no_session_uses_in_memory_session_manager() {
+        let services = services_for_session(&SessionBuilderConfig {
+            no_session: true,
+            ..Default::default()
+        });
+
+        assert!(services.session_manager.is_in_memory());
     }
 
     #[test]

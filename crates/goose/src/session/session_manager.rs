@@ -440,10 +440,20 @@ impl SessionManager {
         }
     }
 
+    pub fn in_memory() -> Self {
+        Self {
+            storage: Arc::new(SessionStorage::in_memory()),
+        }
+    }
+
     pub fn instance() -> Self {
         Self {
             storage: Arc::clone(&SESSION_STORAGE),
         }
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        self.storage.is_in_memory()
     }
 
     pub fn storage(&self) -> &Arc<SessionStorage> {
@@ -839,9 +849,14 @@ impl SessionManager {
     }
 }
 
+enum SessionStorageLocation {
+    Directory(PathBuf),
+    InMemory,
+}
+
 pub struct SessionStorage {
     pool: tokio::sync::OnceCell<Pool<Sqlite>>,
-    session_dir: PathBuf,
+    location: SessionStorageLocation,
     action_required: Arc<crate::action_required_manager::ActionRequiredManager>,
 }
 
@@ -1097,38 +1112,83 @@ impl SessionStorage {
         pool_options.connect_lazy_with(options)
     }
 
+    fn create_in_memory_pool() -> Result<Pool<Sqlite>> {
+        let options = "sqlite::memory:"
+            .parse::<SqliteConnectOptions>()?
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(30));
+
+        // An in-memory database disappears when its last connection closes, so keep
+        // a single persistent connection that is never reaped or dropped on acquire.
+        Ok(SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .test_before_acquire(false)
+            .connect_lazy_with(options))
+    }
+
     pub fn new(data_dir: PathBuf) -> Self {
-        let session_dir = data_dir.join(SESSIONS_FOLDER);
+        Self::with_location(SessionStorageLocation::Directory(
+            data_dir.join(SESSIONS_FOLDER),
+        ))
+    }
+
+    pub fn in_memory() -> Self {
+        Self::with_location(SessionStorageLocation::InMemory)
+    }
+
+    fn with_location(location: SessionStorageLocation) -> Self {
         Self {
             pool: tokio::sync::OnceCell::new(),
-            session_dir,
+            location,
             action_required: Arc::new(crate::action_required_manager::ActionRequiredManager::new()),
         }
+    }
+
+    fn is_in_memory(&self) -> bool {
+        matches!(self.location, SessionStorageLocation::InMemory)
     }
 
     pub(crate) async fn pool(&self) -> Result<&Pool<Sqlite>> {
         self.pool
             .get_or_try_init(|| async {
-                let db_path = self.session_dir.join(DB_NAME);
-                // Bootstrap connections must never enter the application pool with
-                // schema metadata cached before migrations finished.
-                let bootstrap = Self::create_pool(&db_path, SqlitePoolOptions::new().max_connections(1));
-                let schema_exists = sqlx::query_scalar::<_, bool>(
-                    r#"SELECT EXISTS (SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version')"#,
-                )
-                .fetch_one(&bootstrap)
-                .await?;
+                match &self.location {
+                    SessionStorageLocation::Directory(session_dir) => {
+                        let db_path = session_dir.join(DB_NAME);
+                        // Bootstrap connections must never enter the application pool with
+                        // schema metadata cached before migrations finished.
+                        let bootstrap = Self::create_pool(
+                            &db_path,
+                            SqlitePoolOptions::new().max_connections(1),
+                        );
+                        let schema_exists = sqlx::query_scalar::<_, bool>(
+                            r#"SELECT EXISTS (SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version')"#,
+                        )
+                        .fetch_one(&bootstrap)
+                        .await?;
 
-                if schema_exists {
-                    Self::run_migrations(&bootstrap).await?;
-                } else {
-                    Self::create_schema(&bootstrap).await?;
-                    if let Err(e) = Self::import_legacy(&bootstrap, &self.session_dir).await {
-                        warn!("Failed to import some legacy sessions: {}", e);
+                        if schema_exists {
+                            Self::run_migrations(&bootstrap).await?;
+                        } else {
+                            Self::create_schema(&bootstrap).await?;
+                            if let Err(e) = Self::import_legacy(&bootstrap, session_dir).await {
+                                warn!("Failed to import some legacy sessions: {}", e);
+                            }
+                        }
+                        bootstrap.close().await;
+                        Ok::<_, anyhow::Error>(Self::create_pool(
+                            &db_path,
+                            SqlitePoolOptions::new(),
+                        ))
+                    }
+                    SessionStorageLocation::InMemory => {
+                        let pool = Self::create_in_memory_pool()?;
+                        Self::create_schema(&pool).await?;
+                        Ok(pool)
                     }
                 }
-                bootstrap.close().await;
-                Ok::<_, anyhow::Error>(Self::create_pool(&db_path, SqlitePoolOptions::new()))
             })
             .await
     }
@@ -1906,7 +1966,9 @@ impl SessionStorage {
 
         tx.commit().await?;
         #[cfg(feature = "telemetry")]
-        crate::posthog::emit_session_started();
+        if !self.is_in_memory() {
+            crate::posthog::emit_session_started();
+        }
         Ok(session)
     }
 
@@ -3178,6 +3240,36 @@ mod tests {
 
     const NUM_CONCURRENT_SESSIONS: i32 = 10;
     const GENERATED_SESSION_NAME: &str = "Generated session name";
+
+    #[tokio::test]
+    async fn in_memory_session_store_keeps_data_in_memory() {
+        let _isolated = crate::config::paths::IsolatedPathRoot::new();
+        let data_dir = crate::config::paths::Paths::data_dir();
+        let session_manager = SessionManager::in_memory();
+
+        let session = session_manager
+            .create_session(
+                PathBuf::from("/tmp/in-memory-session"),
+                "CLI Session".to_string(),
+                SessionType::Hidden,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        session_manager
+            .add_message(&session.id, &Message::user().with_text("hello"))
+            .await
+            .unwrap();
+
+        let loaded = session_manager
+            .get_session(&session.id, true)
+            .await
+            .unwrap();
+        assert_eq!(loaded.name, "CLI Session");
+        assert_eq!(loaded.message_count, 1);
+        assert_eq!(loaded.conversation.unwrap().messages().len(), 1);
+        assert!(!data_dir.join(SESSIONS_FOLDER).exists());
+    }
 
     #[cfg(unix)]
     #[tokio::test]
